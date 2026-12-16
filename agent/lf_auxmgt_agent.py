@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -55,6 +55,11 @@ AUX_MGT_LITE_FLAG = 1 << 59   # current_flags IF_AUX_MGT_LITE
 IF_DOWN_FLAG = 0x1            # current_flags if_down
 INTEREST_AUX_MGT = 1 << 29    # covers BOTH aux flags: always send them together
 INTEREST_IFDOWN = 1 << 23
+# add_sta flags (lanforge-scripts py-json/LANforge/add_sta.py)
+ADD_STA_SECURITY = {"wpa": 0x10, "wpa2": 0x400, "wpa3": 0x10000000000, "open": 0}
+ADD_STA_SECURITY_MASK = 0x10 | 0x400 | 0x10000000000
+# Station names the agent uses (sta0000 / sta0100); others on the box are never touched.
+AGENT_STATIONS = tuple("sta{:04d}".format(i) for i in (0, 100))
 
 # A resource's btserver keeps a TCP connection to its manager's GUI port.
 MANAGER_PORT = 4002
@@ -249,10 +254,13 @@ class Agent:
             self.step("No LANforgeGUI_* directory found in {}; cannot start the JSON API".format(LF_HOME),
                       logging.ERROR)
             return
-        cmd = ("runuser -u lanforge -- bash -c 'cd {} && nohup ./lfclient.bash -daemon -s localhost "
-               "> /home/lanforge/lf-auxmgt-gui.log 2>&1 < /dev/null &'").format(gui)
+        cmd = ("runuser -u lanforge -- bash -c 'cd {} && exec ./lfclient.bash -daemon -s localhost "
+               "> /home/lanforge/lf-auxmgt-gui.log 2>&1 < /dev/null'").format(gui)
         self.step("Starting the LANforge GUI in daemon mode for the JSON API: {}".format(gui))
-        run(cmd, timeout=30)
+        # Started in its own session and not waited for: the GUI keeps running after this returns.
+        # (Waiting on its output pipe made the launch "time out" even though the GUI had started.)
+        subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
 
     def ensure_lanforge(self):
         self.set_boot("running", "lanforge", "waiting for btserver")
@@ -366,7 +374,7 @@ class Agent:
     def stations(self):
         res = self.resource
         data = api_get("/port/1/{}/list?fields=alias,port+type,parent+dev,ip,ssid,down,phantom,"
-                       "port_cur_flags_h,channel,signal,ap".format(res))
+                       "port_cur_flags_h,channel,signal,ap,mac".format(res))
         out = []
         for eid, info in entries(data, "interfaces", "interface").items():
             if info.get("port type") != "WIFI-STA":
@@ -386,6 +394,7 @@ class Agent:
                 "signal": info.get("signal"),
                 "down": info.get("down"),
                 "phantom": info.get("phantom"),
+                "mac": info.get("mac"),
                 "aux_mgt": bool(high & (AUX_MGT_FLAG >> 32)),
                 "aux_mgt_lite": bool(high & (AUX_MGT_LITE_FLAG >> 32)),
             })
@@ -419,16 +428,137 @@ class Agent:
         aux.sort(key=lambda s: (s["ip"] is None, s["down"]))
         return aux[0] if aux else None
 
-    def set_aux(self, name, on):
+    # ----------------------------------------------------------- the manager's copy of our ports
+    #
+    # The manager keeps its own copy of every port of this resource, and on every reconnect it
+    # recreates those stations and resends their flags (btserver Card::handleConnectHelper ->
+    # Port::flushToRemote). A change made only on this box is undone at the next reconnect,
+    # and without eth0 that drops the box off the cluster. So every station change goes to the
+    # manager first (it stores it and forwards it here), then to this box's own LANforge.
+
+    def manager_ip(self):
+        """The manager this box links to; remembered, so it is known while the link is down."""
+        links = manager_links()
+        if links:
+            ip = links[0]["manager"]
+            if (self.read_state("manager.json") or {}).get("ip") != ip:
+                self.write_state("manager.json", {"ip": ip})
+            return ip
+        return (self.read_state("manager.json") or {}).get("ip")
+
+    def manager_cli(self, command, data, wait=0):
+        """One CLI command to the manager's JSON API. Retries for `wait` seconds while the
+        manager is unreachable. True when the manager took it."""
+        ip = self.manager_ip()
+        if not ip:
+            return False
+        deadline = time.time() + wait
+        while True:
+            try:
+                r = requests.post("http://{}:8080/cli-json/{}".format(ip, command), json=data, timeout=5)
+                if r.status_code < 300:
+                    return True
+                log.warning("manager %s refused %s %s: HTTP %s", ip, command, data.get("port") or data.get("sta_name"),
+                            r.status_code)
+                return False
+            except requests.RequestException:
+                if time.time() >= deadline:
+                    return False
+                time.sleep(3)
+
+    def port_cmd(self, command, data, wait=0, local=True):
+        """A port change: on the manager first, then on this box. A change the manager did not
+        get is remembered and sent to it after the next reconnect (resync_manager)."""
+        name = data.get("port") or data.get("sta_name")
+        sent = self.manager_cli(command, data, wait)
+        if not sent:
+            self.mark_unsynced(name)
+        if local:
+            try:
+                api_cli(command, data)
+            except requests.RequestException as e:
+                if not sent:
+                    raise
+                log.debug("local %s %s after the manager: %s", command, name, e)
+        return sent
+
+    def mark_unsynced(self, name):
+        if name:
+            names = set(self.read_state("unsynced.json") or [])
+            if name not in names:
+                names.add(name)
+                self.write_state("unsynced.json", sorted(names))
+
+    def remember_station(self, name, net):
+        nets = self.read_state("station_nets.json") or {}
+        nets[name] = {k: net.get(k) for k in ("ssid", "password", "security", "bssid", "radio")}
+        self.write_state("station_nets.json", nets)
+
+    def resync_manager(self):
+        """After a reconnect: give the manager the stations changed while it was unreachable,
+        so its copy matches this box before the next reconnect flushes it back."""
+        names = self.read_state("unsynced.json") or []
+        if not names or not manager_links():
+            return
+        nets = self.read_state("station_nets.json") or {}
+        left = []
+        for name in names:
+            s = self.station(name)
+            if not s:
+                ok = self.manager_cli("rm_vlan", {"shelf": 1, "resource": self.resource, "port": name})
+            else:
+                net = nets.get(name) or {}
+                sec = str(net.get("security") or "open").lower()
+                ok = self.manager_cli("add_sta", {
+                    "shelf": 1, "resource": self.resource, "radio": s["radio"], "sta_name": name,
+                    "ssid": s["ssid"] or net.get("ssid"), "key": net.get("password") or "[BLANK]",
+                    "mac": s.get("mac") or "xx:xx:xx:xx:*:xx", "ap": net.get("bssid") or "DEFAULT", "mode": 0,
+                    "flags": ADD_STA_SECURITY.get(sec, 0), "flags_mask": ADD_STA_SECURITY_MASK})
+                flags = (IF_DOWN_FLAG if s["down"] in (True, "true") else 0) | \
+                        ((AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if s["aux_mgt"] else 0)
+                ok = ok and self.manager_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                                                          "current_flags": flags,
+                                                          "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+            if ok:
+                self.step("Manager's copy of {} updated".format(name))
+            else:
+                left.append(name)
+        if left:
+            self.write_state("unsynced.json", left)
+        else:
+            self.remove_state("unsynced.json")
+
+    def manager_stations(self):
+        """Station names the manager has on file for this resource ([] if it can't be read)."""
+        ip = self.manager_ip()
+        if not ip or not manager_links():
+            return []
+        try:
+            r = requests.get("http://{}:8080/port/1/{}/list?fields=alias,port+type".format(ip, self.resource), timeout=5)
+            data = r.json() if r.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return []
+        return [eid.split(".")[-1] for eid, info in entries(data, "interfaces", "interface").items()
+                if eid and info.get("port type") == "WIFI-STA"]
+
+    def remove_leftovers(self, keep):
+        """Delete the agent's other station (sta0000/sta0100) here and in the manager's copy."""
+        names = {s["name"] for s in self.stations()} | set(self.manager_stations())
+        for name in AGENT_STATIONS:
+            if name != keep and name in names:
+                self.delete_station(name)
+                self.step("Removed the leftover station {}".format(name))
+
+    def set_aux(self, name, on, local=True):
         flags = (AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if on else 0
-        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
-                             "current_flags": flags, "interest": INTEREST_AUX_MGT})
+        self.port_cmd("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                                   "current_flags": flags, "interest": INTEREST_AUX_MGT}, local=local)
 
     def delete_station(self, name):
         # An admin-up Aux mgt port cannot be deleted: clear Aux mgt and admin it down first.
-        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
-                             "current_flags": IF_DOWN_FLAG, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
-        api_cli("rm_vlan", {"shelf": 1, "resource": self.resource, "port": name})
+        self.port_cmd("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                                   "current_flags": IF_DOWN_FLAG, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+        self.port_cmd("rm_vlan", {"shelf": 1, "resource": self.resource, "port": name})
         wait_until(lambda: all(s["name"] != name for s in self.stations()), 30, what="delete " + name)
 
     def station(self, name):
@@ -436,7 +566,14 @@ class Agent:
 
     def create_station(self, radio, ssid, password, security, start_id, aux, bssid=None):
         script = os.path.join(self.config["scripts_dir"], "py-scripts", "create_station.py")
-        cmd = [sys.executable, script, "--mgr", "127.0.0.1",
+        name = "sta{:04d}".format(start_id)
+        self.remember_station(name, {"ssid": ssid, "password": password, "security": security,
+                                     "bssid": bssid, "radio": radio})
+        # Through the manager while linked, so its copy has the station; else on this box only.
+        mgr = self.manager_ip() if manager_links() else None
+        if not mgr:
+            self.mark_unsynced(name)
+        cmd = [sys.executable, script, "--mgr", mgr or "127.0.0.1",
                "--radio", "1.{}.{}".format(self.resource, radio),
                "--ssid", ssid, "--passwd", password or "[BLANK]", "--security", security or "open",
                "--num_stations", "1", "--start_id", str(start_id)]
@@ -445,7 +582,8 @@ class Agent:
         if aux:
             cmd += ["--aux_mgt", "--aux_mgt_lite"]
         shown = ["***" if i > 0 and cmd[i - 1] == "--passwd" else c for i, c in enumerate(cmd)]
-        self.step("create_station.py " + " ".join(shlex.quote(c) for c in shown[2:]))
+        self.step("create_station.py " + " ".join(shlex.quote(c) for c in shown[2:])
+                  + ("" if mgr else "   (no manager link: on this box only)"))
         try:
             proc = subprocess.run(cmd, cwd=os.path.dirname(script), stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, timeout=900)
@@ -474,6 +612,7 @@ class Agent:
                 s = self.station(mgmt["name"])
                 self.step("Keeping management station {} ({} on {}, IP {})".format(
                     s["eid"], s["ssid"], s["radio"], s["ip"]))
+                self.after_station(s["name"])
                 return
             self.step("Management station {} has no IP; replacing it with the default station".format(mgmt["eid"]),
                       logging.WARNING)
@@ -506,10 +645,17 @@ class Agent:
             s = self.station("sta0000")
             if ok and s and s["ip"] and s["aux_mgt"]:
                 self.step("Management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+                self.after_station(s["name"])
                 return
             errors.append("{} did not come up".format(net["ssid"]))
             self.step("The station on {} did not come up".format(net["ssid"]), logging.WARNING)
         raise RuntimeError("No management station: " + "; ".join(errors))
+
+    def after_station(self, name):
+        """The management station works: bring the manager's copy up to date and drop leftovers."""
+        if manager_links():
+            self.resync_manager()
+            self.remove_leftovers(keep=name)
 
     def boot_once(self, _request=None):
         """One pass of the boot steps, inside the current job. Returns True on success."""
@@ -586,7 +732,8 @@ class Agent:
             raise RuntimeError("The manager was not reachable over {}; rolled back".format(ssid))
         link = linked()[0]
         self.step("Manager {} reached (local IP {})".format(link["manager"], link["local"]))
-        if old and self.station(old["name"]):
+        self.resync_manager()
+        if old and (self.station(old["name"]) or old["name"] in self.manager_stations()):
             self.delete_station(old["name"])
             self.step("Deleted the old management station {}".format(old["eid"]))
         self.clear_pending()
@@ -778,8 +925,8 @@ class Agent:
     def set_station(self, name, up, aux):
         """Admin up/down and Aux mgt on/off in one set_port."""
         flags = (0 if up else IF_DOWN_FLAG) | ((AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if aux else 0)
-        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
-                             "current_flags": flags, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+        self.port_cmd("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                                   "current_flags": flags, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
 
     def switch(self, req):
         """Move the management station to another network, confirm-or-roll-back:
@@ -831,9 +978,19 @@ class Agent:
             self.job["phase"] = "moving"
             deadline = time.time() + timeout
             self.save_pending({"old": old, "new": new_name, "ssid": ssid, "deadline": deadline})
+            # The manager stores an Aux mgt request even while another Aux port is still up, so
+            # record the new station's Aux mgt there first, while the link still works ...
             if old:
+                self.set_aux(new_name, True, local=False)
                 self.set_station(old["name"], up=False, aux=False)
                 self.step("Old station {} parked: Aux mgt off, admin down".format(old["eid"]))
+            # ... then here (off/on, so this box really opens the Aux mgt sockets on it).
+            if old:
+                try:
+                    api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": new_name,
+                                         "current_flags": 0, "interest": INTEREST_AUX_MGT})
+                except requests.RequestException:
+                    pass
             self.set_aux(new_name, True)
             if not wait_until(lambda: (self.station(new_name) or {}).get("aux_mgt"), 20, what="aux on new"):
                 self.step("Could not enable Aux mgt on {}".format(new_name), logging.ERROR)
@@ -863,15 +1020,34 @@ class Agent:
             self.step("Deleted the new station {}".format(new_name))
         if not old:
             return
-        self.set_station(old["name"], up=True, aux=True)
-        self.step("Old station {} back up with Aux mgt".format(old["eid"]))
+        # Old station up first, without Aux mgt, so this box is back on the old network; then
+        # the manager (reachable there again) gets the change before Aux mgt is turned on here.
+        try:
+            api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
+                                 "current_flags": 0, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+        except requests.RequestException:
+            pass
         if wait_until(lambda: (self.station(old["name"]) or {}).get("ip"), 120, interval=5, what="old ip"):
             self.step("Old station {} has IP {} again".format(old["eid"], self.station(old["name"])["ip"]))
         else:
             self.step("Old station {} has no IP yet; the boot check will keep retrying".format(old["eid"]),
                       logging.WARNING)
+        sent = self.manager_cli("rm_vlan", {"shelf": 1, "resource": self.resource, "port": new_name}, wait=60)
+        flags = AUX_MGT_FLAG | AUX_MGT_LITE_FLAG
+        sent = self.manager_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
+                                             "current_flags": flags,
+                                             "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT}, wait=10) and sent
+        if not sent:
+            self.mark_unsynced(old["name"])
+            self.mark_unsynced(new_name)
+            self.step("The manager was not reachable to record the roll-back; it is sent after the reconnect",
+                      logging.WARNING)
+        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
+                             "current_flags": flags, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+        self.step("Old station {} back up with Aux mgt".format(old["eid"]))
         if wait_until(lambda: bool(manager_links()), 120, interval=5, what="manager link"):
             self.step("Manager {} reached again".format(manager_links()[0]["manager"]))
+            self.resync_manager()
 
     def _recover_old(self, old):
         """If the old station lost its connection (e.g. the radio changed channel), bounce it."""
@@ -881,8 +1057,8 @@ class Agent:
         if s and s["ip"]:
             return
         self.step("Old station {} lost its IP; bringing it back up".format(old["eid"]), logging.WARNING)
-        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
-                             "current_flags": 0, "interest": INTEREST_IFDOWN})
+        self.port_cmd("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
+                                   "current_flags": 0, "interest": INTEREST_IFDOWN})
         wait_until(lambda: (self.station(old["name"]) or {}).get("ip"), 90, interval=5, what="old ip")
 
     def start_job(self, kind, target, request):

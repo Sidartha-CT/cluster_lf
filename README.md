@@ -208,15 +208,26 @@ To update: `git pull && ./setup.sh ui`.
 
 It retries every 60 seconds until all of this succeeds.
 
+### Keeping the manager's copy in step
+
+A manager keeps its own copy of every resource's ports, and when a resource reconnects (after a reboot, or after a network switch) it pushes that copy back to the resource.
+Changes made only on the resource would be undone at that moment, including Aux mgt.
+
+So the agent sends every station change (create, Aux mgt on/off, up/down, delete) to the **manager's** API first (`http://<manager>:8080`).
+The manager updates its copy and forwards the change to the resource.
+When no manager can be reached (during a switch, or after a rollback), the agent makes the change locally, notes the station in `/var/lib/lf-auxmgt/unsynced.json`,
+and sends its current settings to the manager as soon as the link is back.
+Leftover management stations from earlier runs (`sta0000`/`sta0100`) are removed on both sides; other stations are left alone.
+
 ### Moving to another network (from the UI)
 
 The UI sends one request to the agent (`POST :8095/api/switch`). The agent does the rest locally, against its own LANforge:
 
 1. Create the new station on the chosen radio, without Aux mgt, and wait for its IP. If it gets none, the new station is deleted and nothing else changes.
-2. **Hand over:** turn Aux mgt off on the old station and set it admin down (it is kept), then turn Aux mgt + lite on for the new one.
+2. **Hand over:** record Aux mgt for the new station at the manager, turn Aux mgt off on the old station and set it admin down (it is kept), then turn Aux mgt + lite on for the new one.
    Only one admin-up Aux mgt port is allowed per resource, so the manager link drops briefly here.
 3. Wait up to 10 minutes for the box to reconnect to a manager without using the old station. That's the time to move the manager onto the new network too.
-4. **Reconnected:** delete the old station. **Not reconnected:** delete the new station and bring the old one back with Aux mgt. The box rejoins on the old network.
+4. **Reconnected:** bring the manager's copy up to date and delete the old station. **Not reconnected:** delete the new station and bring the old one back with Aux mgt. The box rejoins on the old network, and the manager's copy is corrected then.
 
 The pending switch is saved in `/var/lib/lf-auxmgt`, so a reboot during step 3 still finishes or rolls back.
 
@@ -244,4 +255,5 @@ npm run build      # rebuild dist/, then commit it
 ## Notes
 
 - The agent API on port 8095 has no login. Anyone who can reach it can start a switch or a realm change, so only use it on a lab network.
-- The manager's stored copy of a resource's ports isn't updated when the agent changes stations locally. When a resource reconnects, the manager may push old settings back. This still needs to be tested.
+- Tested on 204.24 with eth0 plugged in: after a reboot the Aux mgt station came back on its own, the same on the resource and in the manager's copy.
+  Running without eth0, where the manager link goes over the Aux mgt station, has not been tested yet.
