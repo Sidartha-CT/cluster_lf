@@ -45,14 +45,6 @@ function Stat({ value, label }) {
   )
 }
 
-function SectionTitle({ children }) {
-  return (
-    <Typography sx={{ fontSize: 12, fontWeight: 700, color: MUTED, letterSpacing: 1, textTransform: 'uppercase', mb: 1.25 }}>
-      {children}
-    </Typography>
-  )
-}
-
 export default function App() {
   const [scan, setScan] = useState(null)
   const [scanning, setScanning] = useState(false)
@@ -125,11 +117,12 @@ export default function App() {
   }, [runScan])
 
   // ------------------------------------------------------------ derived
-  const managers = useMemo(() => (scan?.managers || []).map((m) => ({
-    ...m,
-    resources: m.resources.map((r) => ({ ...r, key: `${m.ip}/${r.eid}`, managerIp: m.ip, managerName: m.hostname || m.ip })),
-  })), [scan])
-  const allResources = useMemo(() => managers.flatMap((m) => m.resources), [managers])
+  const managers = useMemo(() => (scan?.managers || []).map((m) => {
+    const row = (r) => ({ ...r, key: `${m.ip}/${r.eid}`, managerIp: m.ip, managerName: m.hostname || m.ip, realm: m.realm })
+    return { ...m, resources: m.resources.map(row), self: m.self ? row(m.self) : null }
+  }), [scan])
+  // Every card: resources of clusters, plus stand-alone LANforges (a manager with nothing joined).
+  const allResources = useMemo(() => managers.flatMap((m) => (m.self ? [...m.resources, m.self] : m.resources)), [managers])
   const byKey = useMemo(() => Object.fromEntries(allResources.map((r) => [r.key, r])), [allResources])
 
   const stateOf = useCallback(
@@ -139,14 +132,21 @@ export default function App() {
 
   const clusters = managers.filter((m) => m.resources.length > 0)
   const withAgents = clusters.filter((m) => m.resources.some((r) => r.agent))
-  const standalone = managers.filter((m) => m.resources.length === 0)
+  const standaloneRows = managers.filter((m) => m.self).map((m) => m.self)
+  const standaloneDown = managers.filter((m) => !m.resources.length && !m.self)
+  const standaloneCount = standaloneRows.length + standaloneDown.length
+  const agentCount = withAgents.length + standaloneRows.filter((r) => r.agent).length
 
   const q = query.trim().toLowerCase()
-  const matches = (m) => !q || [m.hostname, m.ip, `realm ${m.realm}`, String(m.realm),
-    ...m.resources.flatMap((r) => [r.hostname, r.ip, r.eid, r.agent?.mgmt_station?.ssid])]
-    .some((v) => String(v || '').toLowerCase().includes(q))
-  const shownClusters = (view === 'auxmgt' ? withAgents : clusters).filter(matches)
-  const shownStandalone = view === 'all' ? standalone.filter(matches) : []
+  const hit = (...vals) => !q || vals.some((v) => String(v ?? '').toLowerCase().includes(q))
+  const rowHit = (r) => hit(r.hostname, r.ip, r.eid, r.agent?.mgmt_station?.ssid)
+  const matches = (m) => hit(m.hostname, m.ip, `realm ${m.realm}`, m.realm) || m.resources.some(rowHit)
+  const shownClusters = view === 'standalone' ? [] : (view === 'auxmgt' ? withAgents : clusters).filter(matches)
+  const showStandalone = view === 'standalone' || view === 'all' || view === 'auxmgt'
+  const shownStandaloneRows = !showStandalone ? [] : standaloneRows
+    .filter((r) => view !== 'auxmgt' || r.agent).filter((r) => rowHit(r) || hit(`realm ${r.realm}`, r.realm))
+  const shownStandaloneDown = view === 'standalone' || view === 'all'
+    ? standaloneDown.filter((m) => hit(m.ip, `realm ${m.realm}`, m.realm)) : []
 
   const dut = duts.find((d) => d.name === dutName) || null
   const selectedRows = [...selected].map((k) => byKey[k]).filter(Boolean)
@@ -201,7 +201,8 @@ export default function App() {
   const confirmRealm = async (targets, confirmTimeout) => {
     setJoining(true)
     try {
-      const { results } = await startRealm(targets.map(({ ip, realm, resource }) => ({ ip, realm, resource })), confirmTimeout)
+      const { results } = await startRealm(targets.map(({ ip, realm, resource, make_resource: mk }) => ({
+        ip, realm, resource, make_resource: mk })), confirmTimeout)
       const started = {}
       const failed = []
       results.forEach((res, i) => {
@@ -242,21 +243,28 @@ export default function App() {
   }, [runningKey, jobs, byKey, runScan])
 
   // ------------------------------------------------------------ install lf-auxmgt
-  const confirmInstall = async ({ user, password, network }) => {
+  // One install job per manager (a stand-alone LANforge is its own manager).
+  const confirmInstall = async ({ user, password, network, realm, ids }) => {
     setInstalling(true)
     setInstallError(null)
-    try {
-      const job = await startInstall({
-        manager: installRows[0].managerIp, eids: installRows.map((r) => r.eid), user, password, network,
-      })
-      setInstallJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
-      selectMany(installRows, false)
-      setInstallOpen(false)
-    } catch (err) {
-      setInstallError(err.message)
-    } finally {
-      setInstalling(false)
+    const groups = {}
+    installRows.forEach((r) => { (groups[r.managerIp] = groups[r.managerIp] || []).push(r) })
+    const failed = []
+    for (const [manager, rows] of Object.entries(groups)) {
+      try {
+        const job = await startInstall({
+          manager, eids: rows.map((r) => r.eid), user, password, network, realm,
+          ids: Object.fromEntries(rows.filter((r) => ids[r.key]).map((r) => [r.eid, ids[r.key]])),
+        })
+        setInstallJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
+        selectMany(rows, false)
+      } catch (err) {
+        failed.push(`${rows.map((r) => r.hostname || r.eid).join(', ')}: ${err.message}`)
+      }
     }
+    setInstalling(false)
+    if (failed.length) setInstallError(failed.join(' · '))
+    else setInstallOpen(false)
   }
 
   const activeInstalls = installJobs.filter((j) => j.targets.some((t) => t.state === 'queued' || t.state === 'running'))
@@ -291,7 +299,7 @@ export default function App() {
   const log = logRow ? logOf(logRow) : null
 
   // ------------------------------------------------------------ render
-  const extraCount = (settings?.managers?.length || 0) + (settings?.subnets?.length || 0)
+  const extraCount = (settings?.managers?.length || 0) + (settings?.subnets?.length || 0) + (settings?.allowed?.length || 0)
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: PAGE_BG, pb: selected.size ? 14 : 5 }}>
       <AppBar position="sticky" sx={{ bgcolor: APPBAR_BG, color: 'white', boxShadow: '0 2px 8px rgba(0,0,0,0.12)' }}>
@@ -321,20 +329,21 @@ export default function App() {
             onChange={(e) => setQuery(e.target.value)} sx={{ width: { xs: '100%', sm: 300 } }} />
           <ToggleButtonGroup size="small" exclusive value={view} onChange={(_, v) => v && setView(v)}>
             <ToggleButton value="clusters" sx={{ px: 1.75 }}>Clusters ({clusters.length})</ToggleButton>
-            <ToggleButton value="auxmgt" sx={{ px: 1.75 }}>With lf-auxmgt ({withAgents.length})</ToggleButton>
-            <ToggleButton value="all" sx={{ px: 1.75 }}>All managers ({managers.length})</ToggleButton>
+            <ToggleButton value="standalone" sx={{ px: 1.75 }}>Stand-alone ({standaloneCount})</ToggleButton>
+            <ToggleButton value="auxmgt" sx={{ px: 1.75 }}>With lf-auxmgt ({agentCount})</ToggleButton>
+            <ToggleButton value="all" sx={{ px: 1.75 }}>All ({managers.length})</ToggleButton>
           </ToggleButtonGroup>
           <Box sx={{ flex: 1 }} />
           <Box sx={{ display: 'flex', gap: 2.5 }}>
             <Stat value={managers.length} label="managers" />
-            <Stat value={allResources.filter((r) => !r.phantom).length} label="resources online" />
+            <Stat value={allResources.filter((r) => !r.phantom).length} label="LANforges online" />
             <Stat value={allResources.filter((r) => r.agent).length} label="with lf-auxmgt" />
           </Box>
         </Paper>
 
         <Typography sx={{ fontSize: 13, color: MUTED, mb: 2, px: 0.5 }}>
-          Click resource cards to select them. <b style={{ color: INK }}>Ready</b> ones can be moved to another network;
-          ones with <b style={{ color: INK }}>no lf-auxmgt</b> can have it installed.
+          Click cards to select them. <b style={{ color: INK }}>Ready</b> ones can move to another network or join a realm;
+          ones with <b style={{ color: INK }}>no lf-auxmgt</b> can have it installed. Stand-alone LANforges work the same way.
         </Typography>
 
         {scanError && <Alert severity="error" sx={{ mb: 2 }}>{scanError}</Alert>}
@@ -348,7 +357,7 @@ export default function App() {
 
         {scan && (
           <>
-            {shownClusters.length ? (
+            {view !== 'standalone' && (shownClusters.length ? (
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, mb: 3 }}>
                 {shownClusters.map((m) => (
                   <ClusterSection
@@ -369,13 +378,28 @@ export default function App() {
                   {q ? 'Nothing matches the search.' : 'No manager with resource LANforges found.'}
                 </Typography>
               </Paper>
-            )}
+            ))}
 
-            {view === 'all' && shownStandalone.length > 0 && (
+            {(shownStandaloneRows.length > 0 || shownStandaloneDown.length > 0) && (
               <Box sx={{ mb: 3 }}>
-                <SectionTitle>Managers without resources ({shownStandalone.length})</SectionTitle>
-                <StandaloneManagers managers={shownStandalone} />
+                <StandaloneManagers
+                  rows={shownStandaloneRows}
+                  down={shownStandaloneDown}
+                  stateOf={stateOf}
+                  hasLog={(r) => !!logOf(r)}
+                  selected={selected}
+                  onToggle={toggle}
+                  onSelectMany={selectMany}
+                  onShowLog={(r) => setLogKey(r.key)}
+                />
               </Box>
+            )}
+            {view === 'standalone' && !shownStandaloneRows.length && !shownStandaloneDown.length && (
+              <Paper elevation={0} sx={{ border: 1, borderColor: '#E3E7ED', borderRadius: 3, p: 4, textAlign: 'center', mb: 3 }}>
+                <Typography sx={{ color: INK, fontWeight: 600 }}>
+                  {q ? 'Nothing matches the search.' : 'No stand-alone LANforge found.'}
+                </Typography>
+              </Paper>
             )}
 
             <Typography sx={{ fontSize: 13, color: MUTED, px: 0.5 }}>
@@ -446,7 +470,7 @@ export default function App() {
         onCancel={() => setSwitchOpen(false)} onConfirm={confirmSwitch} busy={switching} />
       <JoinRealmDialog open={realmOpen} resources={moveRows} managers={managers}
         onCancel={() => setRealmOpen(false)} onConfirm={confirmRealm} busy={joining} />
-      <InstallDialog open={installOpen} resources={installRows} duts={duts} capability={settings?.install}
+      <InstallDialog open={installOpen} resources={installRows} managers={managers} duts={duts} capability={settings?.install}
         onCancel={() => setInstallOpen(false)} onConfirm={confirmInstall} busy={installing} error={installError} />
       {log && (
         <JobLogDialog title={log.title} steps={log.steps} showDetailsToggle={log.details} onClose={() => setLogKey(null)} />

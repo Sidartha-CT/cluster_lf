@@ -133,7 +133,15 @@ def read_settings():
             data = json.load(f)
     except (OSError, ValueError):
         data = {}
-    return {"managers": list(data.get("managers") or []), "subnets": list(data.get("subnets") or [])}
+    return {"managers": list(data.get("managers") or []), "subnets": list(data.get("subnets") or []),
+            "allowed": list(data.get("allowed") or [])}
+
+
+def is_allowed(ip, settings=None):
+    """The allow-list in Settings: when it has entries, only those IPs can be installed on,
+    moved or changed from the page. Empty = every LANforge can be."""
+    allowed = (settings or read_settings())["allowed"]
+    return not allowed or ip in allowed
 
 
 def write_settings(settings):
@@ -145,7 +153,13 @@ def write_settings(settings):
 
 
 def clean_settings(body):
-    managers, subnets = [], []
+    managers, subnets, allowed = [], [], []
+    for ip in body.get("allowed") or []:
+        ip = str(ip).strip()
+        if not HOST_RE.match(ip):
+            raise ValueError("'{}' is not an IP address".format(ip))
+        if ip not in allowed:
+            allowed.append(ip)
     for ip in body.get("managers") or []:
         ip = str(ip).strip()
         if not HOST_RE.match(ip):
@@ -163,9 +177,9 @@ def clean_settings(body):
             raise ValueError("{} is too large: use /20 or smaller (at most {} addresses)".format(net, MAX_SUBNET_HOSTS))
         if str(net) not in subnets:
             subnets.append(str(net))
-    if len(managers) > 64 or len(subnets) > 32:
-        raise ValueError("At most 64 managers and 32 subnets")
-    return {"managers": managers, "subnets": subnets}
+    if len(managers) > 64 or len(subnets) > 32 or len(allowed) > 256:
+        raise ValueError("At most 64 managers, 32 subnets and 256 allowed LANforges")
+    return {"managers": managers, "subnets": subnets, "allowed": allowed}
 
 
 # --------------------------------------------------------------------------- LANforge / agents
@@ -326,6 +340,7 @@ def manager_summary(ip, realm=None):
     if out["realm"] is None:
         out["realm"] = manager_realm(ip)
     mgr_eid = manager_eid_of(ip, resources)
+    out["joined"] = sum(1 for e, i in resources.items() if e != mgr_eid and not i.get("phantom"))
     # Every resource ID the manager knows (phones and offline boxes too): Join realm must avoid them.
     out["used_ids"] = sorted({int(str(e).split(".")[1]) for e in resources if str(e).count(".") == 1
                               and str(e).split(".")[1].isdigit()})
@@ -355,16 +370,25 @@ def scan(refresh=False):
     targets += [(ip, None, True) for ip in settings["managers"] if ip not in found]
     with ThreadPoolExecutor(max_workers=32) as pool:
         managers = list(pool.map(lambda t: dict(manager_summary(t[0], t[1]), manual=t[2]), targets))
+        # A stand-alone manager (nothing joined) is a LANforge of its own: it gets a card too.
+        for m in managers:
+            m["self"] = None
+            if m["reachable"] and not m["resources"] and m["eid"]:
+                m["self"] = {"eid": m["eid"], "hostname": m["hostname"], "ip": m["ip"], "phantom": False,
+                             "sw_version": m["sw_version"], "agent": None, "reach": None, "standalone": True,
+                             "joined": m.get("joined", 0)}
         # lf-auxmgt agent status and reachability of every live resource LANforge (read-only)
-        live = [r for m in managers for r in m["resources"] if not r["phantom"] and r["ip"]]
+        live = [r for m in managers for r in m["resources"] + ([m["self"]] if m["self"] else [])
+                if not r["phantom"] and r["ip"]]
         for row, (status, reach) in zip(live, pool.map(lambda r: probe_resource(r["ip"]), live)):
             row["agent"], row["reach"] = status, reach
     managers.sort(key=lambda m: (not m["reachable"], m["realm"] if m["realm"] is not None else 999, m["ip"]))
     with install_lock:
         busy = {t["ip"] for j in install_jobs.values() for t in j["targets"] if t["state"] in ("queued", "running")}
     for m in managers:
-        for r in m["resources"]:
+        for r in m["resources"] + ([m["self"]] if m["self"] else []):
             r["installing"] = r["ip"] in busy
+            r["allowed"] = is_allowed(r["ip"], settings)
     return {"scanned_at": scanned_at, "networks": broadcast_addresses()[1:], "subnets": settings["subnets"],
             "managers": managers}
 
@@ -430,7 +454,8 @@ def start_realm(targets, confirm_timeout):
         ip = target.get("ip")
         if not (ip and HOST_RE.match(ip)):
             return {"ip": ip, "ok": False, "error": "bad ip"}
-        body = {"realm": target.get("realm"), "resource": target.get("resource"), "confirm_timeout": confirm_timeout}
+        body = {"realm": target.get("realm"), "resource": target.get("resource"), "confirm_timeout": confirm_timeout,
+                "make_resource": bool(target.get("make_resource"))}
         try:
             r = requests.post("http://{}:{}/api/realm".format(ip, AGENT_PORT), json=body, timeout=8)
             payload = r.json()
@@ -589,7 +614,7 @@ def line_level(line):
     return "info"
 
 
-def run_install_target(t, user, password, network, realm):
+def run_install_target(t, user, password, network):
     def log(msg, level="info"):
         t["log"].append({"time": time.time(), "level": level, "msg": msg})
 
@@ -604,9 +629,13 @@ def run_install_target(t, user, password, network, realm):
         log("Copying setup.sh, agent/ and lf-scripts/ to ~/{}".format(REMOTE_DIR))
         session.put_files(bundle, BUNDLE_FILES, REMOTE_DIR)
 
-        args = ["agent", "--resource", str(t["resource"])]
-        if realm is not None:
-            args += ["--realm", str(realm)]
+        args = ["agent"]
+        if t["resource"] is not None:
+            args += ["--resource", str(t["resource"])]
+        if t["realm"] is not None:
+            args += ["--realm", str(t["realm"])]
+        if t["make_resource"]:
+            args += ["--make-resource"]
         if network:
             args += ["--ssid", network["ssid"], "--security", network["security"]]
             if network.get("password"):
@@ -653,10 +682,32 @@ def start_install(body):
         if not network:
             raise ValueError("Unknown network '{}'".format(body["network"]))
 
+    # Realm to join (another manager's), and resource IDs; default: the manager listing them.
+    join_realm = body.get("realm")
+    if join_realm is not None:
+        try:
+            join_realm = int(join_realm)
+        except (TypeError, ValueError):
+            raise ValueError("realm must be a number")
+        if not 1 <= join_realm <= 254:
+            raise ValueError("realm must be 1-254 (255 never clusters)")
+    ids = {}
+    for eid, val in (body.get("ids") or {}).items():
+        try:
+            ids[str(eid)] = int(val)
+        except (TypeError, ValueError):
+            raise ValueError("resource ID for {} must be a number".format(eid))
+        if not 1 <= ids[str(eid)] <= 511:
+            raise ValueError("resource ID for {} must be 1-511".format(eid))
+    if len(set(ids.values())) != len(ids):
+        raise ValueError("Two LANforges would get the same resource ID")
+
     # Targets come from the manager's own list, not from the browser.
     resources = read_resources(manager)
     mgr_eid = manager_eid_of(manager, resources)
     realm = manager_realm(manager)
+    others = [e for e, i in resources.items() if e != mgr_eid and not i.get("phantom")]
+    settings = read_settings()
     with install_lock:
         busy = {t["ip"] for j in install_jobs.values() for t in j["targets"] if t["state"] in ("queued", "running")}
     targets = []
@@ -665,8 +716,8 @@ def start_install(body):
         problem = None
         if not info:
             problem = "not in {}'s resource list".format(manager)
-        elif eid == mgr_eid or info.get("ctrl-ip") == manager:
-            problem = "is the manager itself"
+        elif (eid == mgr_eid or info.get("ctrl-ip") == manager) and others:
+            problem = "is the manager of {} other device(s)".format(len(others))
         elif not is_lanforge(info):
             problem = "is not a LANforge"
         elif info.get("phantom"):
@@ -675,13 +726,25 @@ def start_install(body):
             problem = "has no control IP"
         elif info["ctrl-ip"] in busy:
             problem = "is already being installed"
+        elif not is_allowed(info["ctrl-ip"], settings):
+            problem = "({}) is not in the allow-list (Settings)".format(info["ctrl-ip"])
         if problem:
             raise ValueError("{} {}".format(eid, problem))
-        targets.append({"eid": eid, "resource": int(eid.split(".")[1]), "ip": info["ctrl-ip"],
+        standalone = eid == mgr_eid or info.get("ctrl-ip") == manager
+        current = int(eid.split(".")[1])
+        if standalone and join_realm is None:
+            # stays stand-alone: keep its realm, resource ID and mode
+            t_realm, t_resource, make_resource = None, None, False
+        else:
+            t_realm = join_realm if join_realm is not None else realm
+            t_resource, make_resource = ids.get(eid, current), standalone
+        targets.append({"eid": eid, "resource": t_resource, "realm": t_realm, "make_resource": make_resource,
+                        "standalone": standalone, "ip": info["ctrl-ip"],
                         "hostname": info.get("hostname"), "state": "queued", "log": [],
                         "error": None, "started": None, "finished": None})
 
-    job = {"id": uuid.uuid4().hex[:12], "created": time.time(), "manager": manager, "realm": realm,
+    job = {"id": uuid.uuid4().hex[:12], "created": time.time(), "manager": manager,
+           "realm": join_realm if join_realm is not None else realm,
            "user": user, "network": network["name"] if network else "Candela-Office (default)", "targets": targets}
     with install_lock:
         install_jobs[job["id"]] = job
@@ -691,7 +754,7 @@ def start_install(body):
     def runner():
         with ThreadPoolExecutor(max_workers=INSTALL_WORKERS) as pool:
             for t in targets:
-                pool.submit(run_install_target, t, user, password, network, realm)
+                pool.submit(run_install_target, t, user, password, network)
     threading.Thread(target=runner, daemon=True).start()
     return job
 
@@ -809,6 +872,9 @@ class Handler(BaseHTTPRequestHandler):
             ids = [(t.get("realm"), t.get("resource")) for t in targets]
             if len(set(ids)) != len(ids):
                 return self.send_json(400, {"error": "Two LANforges would get the same resource ID"})
+            blocked = [t.get("ip") for t in targets if not is_allowed(t.get("ip"))]
+            if blocked:
+                return self.send_json(403, {"error": "Not in the allow-list (Settings): " + ", ".join(map(str, blocked))})
             timeout = min(max(int(body.get("confirm_timeout") or 300), 60), 1800)
             return self.send_json(200, {"results": start_realm(targets, timeout)})
 
@@ -820,6 +886,9 @@ class Handler(BaseHTTPRequestHandler):
             targets = body.get("targets") or []
             if not targets:
                 return self.send_json(400, {"error": "Select at least one LANforge"})
+            blocked = [t.get("ip") for t in targets if not is_allowed(t.get("ip"))]
+            if blocked:
+                return self.send_json(403, {"error": "Not in the allow-list (Settings): " + ", ".join(map(str, blocked))})
             return self.send_json(200, {"results": start_switch(dut, targets)})
 
         return self.send_json(404, {"error": "not found"})

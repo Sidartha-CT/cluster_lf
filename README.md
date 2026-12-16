@@ -87,6 +87,7 @@ The agent's first pass takes one to three minutes; a realm/resource change resta
 | Option | Default |
 |---|---|
 | `--realm N` / `--resource N` | leave as configured on the box |
+| `--make-resource` | off. Allows turning a stand-alone (`both` mode) LANforge into a resource of `--realm`. Refused if anything is joined to it; back to `both` if no manager of that realm answers in 5 minutes |
 | `--password P` | Candela-Office's password; saved in `/etc/lf-auxmgt.conf` (root only) |
 | `--ssid S` / `--security wpa2\|wpa3\|wpa\|open` | `Candela-Office` / `wpa2` |
 | `--radio NAME` | `auto`: try the box's usable radios, best first, until one connects |
@@ -120,6 +121,11 @@ cd cluster_lf
 ### Using the page
 
 The page shows every manager as a highlighted header, with its resource LANforges as cards underneath.
+**Stand-alone LANforges** (a manager in `both` mode with nothing joined) get a card of their own in an orange section.
+Each card shows the box's setup mode (`resource` / `both`): read from `config.values` when lf-auxmgt runs there, inferred from the scan otherwise (dashed).
+
+The filters: **Clusters**, **Stand-alone**, **With lf-auxmgt**, **All**.
+
 **Click cards to select them.** The bar at the bottom then offers what fits the selection:
 
 | Card | What you can do |
@@ -128,6 +134,8 @@ The page shows every manager as a highlighted header, with its resource LANforge
 | **No lf-auxmgt** | **Install lf-auxmgt**: see below |
 | **Unreachable** | nothing: the UI host has no route to that LANforge's IP (it is not the same as "no lf-auxmgt") |
 | **Offline** | nothing: the manager lists it, but it is not connected |
+| **Its own manager** | nothing: a stand-alone box with phones or other devices joined to it is a working manager |
+| *Not in the allow-list* | nothing: see **Allowed LANforges** below |
 
 **Join realm from the page:**
 - Select Ready cards, press **Join realm…** and pick the manager to join. Its realm is used.
@@ -137,26 +145,34 @@ The page shows every manager as a highlighted header, with its resource LANforge
   If the new manager doesn't see it within the time you pick (5 minutes by default), it goes back to its old realm and ID by itself.
 - A resource finds its manager by broadcast, so it must be on **the same network** as the manager it joins.
   Join the realm first, then use **Move to network** if they should both move to another network.
-- Only boxes in **resource** mode are changed; the agent refuses a `both`/`manager` box.
+- A stand-alone (`both` mode) box can join too: tick **Turn … into resources**. The agent switches it to `resource` mode,
+  but refuses if anything is joined to it, and puts `both` mode back if the new manager isn't reached in time.
 
 **Install lf-auxmgt from the page:**
-- Select cards of one manager, press **Install lf-auxmgt**, and enter the SSH login (`root` / `lanforge` by default). You can also pick the management network, which defaults to Candela-Office.
+- Select cards (any managers, stand-alone ones too), press **Install lf-auxmgt**, and enter the SSH login (`root` / `lanforge` by default).
+  You can also pick the management network (default Candela-Office) and a **realm**:
+  - **Keep as is:** resources stay in their cluster with their ID; stand-alone boxes stay stand-alone.
+  - **Join realm N:** pick a manager and a resource ID per box (free IDs are suggested). Stand-alone boxes are turned into resources (`--make-resource`).
+    If no manager of that realm answers within 5 minutes after the install, the box goes back to its old realm, ID and mode.
 - For each LANforge, the UI host:
   - logs in over SSH;
   - copies `setup.sh`, `agent/` and `lf-scripts/` to `~/cluster_lf`;
-  - runs `setup.sh agent --resource <its ID> --realm <the manager's realm>`.
+  - runs `setup.sh agent` with the chosen `--realm`, `--resource` (and `--make-resource`).
 
   So it does the same checks as installing by hand, and **View log** on the card shows every `[OK]`/`[MISSING]` line.
-- The realm and resource ID stay as they are.
 - A login as `lanforge` uses `sudo`.
 - The SSH host key isn't checked, which is fine on a lab network.
-- The manager itself, offline LANforges and non-LANforge devices are refused.
+- Refused: a cluster's manager, a stand-alone box with devices joined to it, offline LANforges and non-LANforge devices.
 
 **Finding LANforges.** The UI finds managers with LANforge's own UDP discovery on port 4002, broadcast on its own networks. Broadcasts don't cross routers, so for LANforges elsewhere open **Settings**:
 - **Managers on other networks:** read directly over HTTP (port 8080) on every scan.
 - **Extra subnets to scan** (for example `192.168.60.0/24`, at most `/20`): the discovery packet is sent to every address in them. Direct packets cross routers.
 
-Both lists are saved on the UI server, so everyone using the page sees them.
+**Allowed LANforges** (Settings): when this list has entries, only those IPs can be installed on, moved or have their realm changed from the page.
+Every other LANforge is shown but can't be selected, and the UI server refuses requests for them too. Empty means all of them.
+Useful on a shared network, for example only `192.168.204.24`.
+
+These lists are saved on the UI server, so everyone using the page sees them.
 
 **Saved data:** networks and settings are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/` and kept across updates. The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
 
@@ -182,8 +198,9 @@ To update: `git pull && ./setup.sh ui`.
 
 1. Waits for LANforge (port 4001), and starts it with `serverctl.bash` if needed.
 2. Waits for the JSON API (port 8080), and starts the GUI headless if nothing answers.
-3. If `realm`/`resource` in `/etc/lf-auxmgt.conf` differ from `/home/lanforge/config.values`, runs lfconfig and restarts LANforge.
-   It only does this in **resource** mode.
+3. If `realm`/`resource` (and `mode`) in `/etc/lf-auxmgt.conf` differ from `/home/lanforge/config.values`, runs lfconfig and restarts LANforge.
+   It only does this in **resource** mode, or when `--make-resource` allowed turning a stand-alone box with nothing joined into a resource.
+   The old values are saved first: if no manager of the new realm is reached within 5 minutes, they are put back.
 4. Finishes a network switch that a reboot interrupted (see below).
 5. Finishes a realm change that a reboot interrupted (see below).
 6. Keeps the existing Aux mgt station if it has an IP. Otherwise it creates `sta0000` with Aux mgt + Aux mgt lite:

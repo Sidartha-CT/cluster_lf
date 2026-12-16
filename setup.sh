@@ -15,6 +15,9 @@
 # Agent options (each one given overrides the value in an existing /etc/lf-auxmgt.conf):
 #   --realm N                  realm this LANforge should be in (default: leave as is)
 #   --resource N               resource ID this LANforge should have (default: leave as is)
+#   --make-resource            allow turning a stand-alone ('both' mode) LANforge into a resource of
+#                              --realm. Refused if anything is joined to it; if no manager of that
+#                              realm answers within 5 minutes, it goes back to 'both' by itself.
 #   --password P               Wi-Fi password of the management network (default: Candela-Office's)
 #   --ssid S                   management network (default: Candela-Office)
 #   --security wpa2|wpa3|wpa|open   (default: wpa2)
@@ -97,7 +100,7 @@ check_common() {
 }
 
 # ------------------------------------------------------------------ agent
-REALM=""; RESOURCE=""; RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0
+REALM=""; RESOURCE=""; RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0; MAKE_RESOURCE=0
 LFS=$LF_HOME/lanforge-scripts
 CLONE_LFS=0
 NEW_CONF=""
@@ -114,6 +117,7 @@ parse_agent_args() {
                 esac
                 shift 2 ;;
             --force) FORCE=1; shift ;;
+            --make-resource) MAKE_RESOURCE=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "Unknown agent option: $1 (see ./setup.sh --help)" ;;
         esac
@@ -142,9 +146,13 @@ check_agent() {
         realm=$(awk '$1=="realm"{print $2}' "$LF_HOME/config.values")
         res=$(awk '$1=="first_client"{print $2}' "$LF_HOME/config.values")
         ok "LANforge config: realm ${realm:-?}, resource ${res:-?}, mode ${mode:-?}"
-        if [ "$mode" != "resource" ]; then
-            warn "this LANforge is in '${mode:-?}' mode, not 'resource': the agent will not change its realm/resource." \
-                 "Install the agent on resource LANforges; use './setup.sh ui' on the manager."
+        if [ "$mode" != "resource" ] && [ "$MAKE_RESOURCE" = 1 ]; then
+            [ -n "$REALM" ] || missing "--make-resource needs --realm (the realm to join)"
+            warn "this LANforge is in '${mode:-?}' mode: the agent will turn it into a resource of realm ${REALM:-?}" \
+                 "(only if nothing is joined to it; back to '${mode:-?}' if no manager of that realm answers in 5 minutes)."
+        elif [ "$mode" != "resource" ]; then
+            warn "this LANforge is in '${mode:-?}' mode, not 'resource': the agent will not change its realm/resource" \
+                 "(add --make-resource --realm N to turn a stand-alone LANforge into a resource)."
         fi
     else
         missing "LANforge config: $LF_HOME/config.values not found (run lfconfig once first)"
@@ -191,9 +199,9 @@ check_agent() {
     NEW_CONF="$(mktemp)"
     trap 'rm -f "$NEW_CONF"' EXIT
     local out
-    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$REALM" "$RESOURCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" 2>&1 <<'EOF'
+    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$REALM" "$RESOURCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" "$MAKE_RESOURCE" 2>&1 <<'EOF'
 import json, os, sys
-path, out, force, lfs, realm, resource, radio, ssid, password, security, port = sys.argv[1:]
+path, out, force, lfs, realm, resource, radio, ssid, password, security, port, make_resource = sys.argv[1:]
 conf = {"realm": None, "resource": None, "api_port": 8095,
         "default_station": {"radio": "auto", "ssid": "Candela-Office", "password": "RiseAnvil%31", "security": "wpa2"}}
 if force != "1" and os.path.exists(path):
@@ -205,6 +213,8 @@ conf["scripts_dir"] = lfs
 for key, val in (("realm", realm), ("resource", resource), ("api_port", port)):
     if val.isdigit():
         conf[key] = int(val)
+if make_resource == "1":
+    conf["mode"] = "resource"
 st = conf["default_station"]
 if ssid and ssid != st.get("ssid") and not password:
     # another network: do not reuse the old network's password (Candela-Office has its default)
@@ -217,9 +227,10 @@ if str(st.get("security")).lower() != "open" and not st.get("password"):
     sys.exit(3)
 with open(out, "w") as f:
     json.dump(conf, f, indent=2)
-print("realm {}, resource {}, network {} ({}), radio {}, API port {}".format(
+print("realm {}, resource {}{}, network {} ({}), radio {}, API port {}".format(
     conf["realm"] if conf["realm"] is not None else "unchanged",
     conf["resource"] if conf["resource"] is not None else "unchanged",
+    ", mode resource" if conf.get("mode") == "resource" else "",
     st["ssid"], st["security"], st["radio"], conf["api_port"]))
 EOF
     ); then

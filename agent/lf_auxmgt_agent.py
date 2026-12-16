@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -66,6 +66,12 @@ STATION_START_IDS = (0, 100)
 DEFAULT_CONFIG = {
     "realm": None,            # None = leave as configured on this box
     "resource": None,
+    # None = keep this box's setup mode. "resource" lets the agent turn a stand-alone
+    # ('both' mode) LANforge into a resource, only when nothing else is joined to it.
+    "mode": None,
+    # After realm/resource/mode change at boot (e.g. right after install), how long to wait
+    # for a manager of the new realm before putting the old values back.
+    "realm_confirm_timeout": 300,
     "api_port": 8095,
     # After a switch, how long the resource may take to reconnect to its manager over the
     # new station before it switches back (time to move the manager to the DUT network).
@@ -275,35 +281,69 @@ class Agent:
 
     # ----------------------------------------------------------- realm / resource
 
-    def ensure_cluster(self):
+    def others_joined(self):
+        """Live entries in this box's own resource list other than itself: LANforges, phones,
+        laptops joined to it. A box with any of these is a working manager and is never turned
+        into a resource."""
+        if not self.api_up():
+            raise RuntimeError("LANforge's JSON API is not answering; cannot check what is joined to this box")
+        own = "1.{}".format(read_config_values().get("first_client"))
+        res = entries(api_get("/resource/list?fields=eid,phantom,hostname"), "resources", "resource")
+        return ["{} ({})".format(info.get("hostname") or "?", eid) for eid, info in res.items()
+                if eid and eid != own and not info.get("phantom")]
+
+    def ensure_cluster(self, record_pending=False):
+        """Make realm/resource/mode in config.values match /etc/lf-auxmgt.conf.
+
+        record_pending (at boot): save the old values first, so resume_pending_realm()
+        confirms the new realm has a manager, and puts the old values back if not."""
         want_realm = self.config.get("realm")
         want_resource = self.config.get("resource")
-        if want_realm is None and want_resource is None:
+        want_mode = self.config.get("mode")
+        if want_realm is None and want_resource is None and not want_mode:
             return
         cv = read_config_values()
-        if cv.get("mode") != "resource":
-            self.step("This LANforge is in '{}' mode, not 'resource': not changing its realm/resource"
-                      .format(cv.get("mode")), logging.WARNING)
-            return
+        cur_mode = cv.get("mode")
         settings = {}
+        if want_mode and want_mode != cur_mode:
+            if want_mode == "resource":
+                others = self.others_joined()
+                if others:
+                    self.step("Not turning this LANforge into a resource: {} joined to it ({})".format(
+                        len(others), ", ".join(others[:5])), logging.WARNING)
+                    return
+            settings["mode"] = want_mode
+        elif cur_mode != "resource" and not want_mode:
+            self.step("This LANforge is in '{}' mode, not 'resource': not changing its realm/resource"
+                      .format(cur_mode), logging.WARNING)
+            return
         if want_realm is not None and str(cv.get("realm")) != str(want_realm):
             settings["realm"] = want_realm
         if want_resource is not None and str(cv.get("first_client")) != str(want_resource):
             settings["resource"] = want_resource
         if not settings:
-            self.step("Realm {} / resource {} already set".format(cv.get("realm"), cv.get("first_client")))
+            self.step("Realm {} / resource {} / mode {} already set".format(
+                cv.get("realm"), cv.get("first_client"), cur_mode))
             return
+        if record_pending and not self.read_state("pending_realm.json"):
+            old = {"realm": int(cv["realm"]), "resource": int(cv["first_client"]), "mode": cur_mode}
+            new = {"realm": int(want_realm if want_realm is not None else cv["realm"]),
+                   "resource": int(want_resource if want_resource is not None else cv["first_client"]),
+                   "mode": want_mode or cur_mode}
+            self.write_state("pending_realm.json", {"old": old, "new": new, "deadline": time.time()
+                                                    + int(self.config.get("realm_confirm_timeout") or 300)})
 
         self.set_boot("running", "cluster", "lfconfig " + ", ".join("{} {}".format(k, v) for k, v in settings.items()))
         script = "".join("{} {}\n".format(k, v) for k, v in settings.items()) + "config\n"
         rc, out = run("cd {} && printf %s {} | ./lfconfig".format(LF_HOME, shlex.quote(script)), timeout=300)
         new = read_config_values()
-        keys = {"realm": "realm", "resource": "first_client"}
+        keys = {"realm": "realm", "resource": "first_client", "mode": "mode"}
         wrong = {k: (v, new.get(keys[k])) for k, v in settings.items() if str(new.get(keys[k])) != str(v)}
         if rc != 0 or wrong:
             log.error("lfconfig output:\n%s", out[-3000:])
             raise RuntimeError("lfconfig did not apply {} (exit {}, wanted/got {})".format(settings, rc, wrong))
-        self.step("lfconfig saved realm {} / resource {}; restarting LANforge".format(new.get("realm"), new.get("first_client")))
+        self.step("lfconfig saved realm {} / resource {} / mode {}; restarting LANforge".format(
+            new.get("realm"), new.get("first_client"), new.get("mode")))
 
         self.start_lanforge()
         if not wait_until(self.btserver_up, 180, what="btserver"):
@@ -475,7 +515,7 @@ class Agent:
         """One pass of the boot steps, inside the current job. Returns True on success."""
         try:
             self.ensure_lanforge()
-            self.ensure_cluster()
+            self.ensure_cluster(record_pending=True)
             self.resume_pending_realm()
             self.resume_pending_switch()
             self.ensure_mgmt_station()
@@ -617,7 +657,7 @@ class Agent:
                 saved = json.load(f)
         except (OSError, ValueError):
             saved = {}
-        saved.update(realm=self.config.get("realm"), resource=self.config.get("resource"))
+        saved.update(realm=self.config.get("realm"), resource=self.config.get("resource"), mode=self.config.get("mode"))
         with open(self.config_path + ".tmp", "w") as f:
             json.dump(saved, f, indent=2)
         os.chmod(self.config_path + ".tmp", 0o600)
@@ -640,12 +680,19 @@ class Agent:
         timeout = int(req.get("confirm_timeout") or 300)
         try:
             cv = read_config_values()
-            if cv.get("mode") != "resource":
-                raise RuntimeError("this LANforge is in '{}' mode, not 'resource'".format(cv.get("mode")))
-            old = {"realm": int(cv["realm"]), "resource": int(cv["first_client"])}
-            self.step("Join realm {} as resource {} (now realm {}, resource {})".format(
-                realm, resource, old["realm"], old["resource"]))
-            if old == {"realm": realm, "resource": resource}:
+            cur_mode = cv.get("mode")
+            if cur_mode != "resource":
+                if not req.get("make_resource"):
+                    raise RuntimeError("this LANforge is in '{}' mode, not 'resource' (allow turning it into a "
+                                       "resource to change that)".format(cur_mode))
+                others = self.others_joined()
+                if others:
+                    raise RuntimeError("{} joined to this LANforge ({}): it is a working manager, not turning it "
+                                       "into a resource".format(len(others), ", ".join(others[:5])))
+            old = {"realm": int(cv["realm"]), "resource": int(cv["first_client"]), "mode": cur_mode}
+            self.step("Join realm {} as resource {} (now realm {}, resource {}, '{}' mode)".format(
+                realm, resource, old["realm"], old["resource"], cur_mode))
+            if cur_mode == "resource" and (old["realm"], old["resource"]) == (realm, resource):
                 self.job.update(state="done", phase="done", finished=time.time())
                 self.step("Already in realm {} as resource {}".format(realm, resource))
                 return
@@ -656,10 +703,11 @@ class Agent:
                     self.step("The current management network {} was not set up by lf-auxmgt; after the restart "
                               "the station is recreated on a known network".format(mgmt["ssid"]), logging.WARNING)
             deadline = time.time() + timeout
-            self.write_state("pending_realm.json", {"old": old, "new": {"realm": realm, "resource": resource},
-                                                    "deadline": deadline})
+            self.write_state("pending_realm.json", {"old": old, "deadline": deadline,
+                                                    "new": {"realm": realm, "resource": resource, "mode": "resource"}})
             self.job["phase"] = "reconfiguring"
-            self.config.update(realm=realm, resource=resource)
+            self.config.update(realm=realm, resource=resource, mode="resource" if cur_mode != "resource"
+                               else self.config.get("mode"))
             self.save_config()
             try:
                 self.ensure_cluster()
@@ -694,12 +742,17 @@ class Agent:
 
     def _realm_roll_back(self, old):
         self.job["phase"] = "rolling back"
+        old_mode = old.get("mode") or "resource"
         self.config.update(realm=old["realm"], resource=old["resource"])
+        if old_mode != "resource" or self.config.get("mode"):
+            self.config["mode"] = old_mode
         self.save_config()
         try:
             self.ensure_cluster()
             self.ensure_mgmt_station()
-            if wait_until(lambda: bool(manager_links()), 180, interval=5, what="manager link"):
+            if old_mode != "resource":
+                self.step("Back to '{}' mode, realm {}, resource {}".format(old_mode, old["realm"], old["resource"]))
+            elif wait_until(lambda: bool(manager_links()), 180, interval=5, what="manager link"):
                 self.step("Back in realm {} as resource {}: manager {} reached".format(
                     old["realm"], old["resource"], manager_links()[0]["manager"]))
             else:
@@ -940,7 +993,8 @@ def make_handler(agent):
                 if agent.boot["state"] != "ready":
                     return self.send_json(409, {"error": "agent not ready: " + agent.boot["state"]})
                 job = agent.start_job("realm", agent.join_realm, {"realm": realm, "resource": resource,
-                                                                   "confirm_timeout": body.get("confirm_timeout")})
+                                                                   "confirm_timeout": body.get("confirm_timeout"),
+                                                                   "make_resource": bool(body.get("make_resource"))})
             elif self.path.startswith("/api/reapply"):
                 job = agent.start_job("boot", agent.boot_once, {})
             else:

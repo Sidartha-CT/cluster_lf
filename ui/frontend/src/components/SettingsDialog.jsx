@@ -61,6 +61,7 @@ function checkCidr(v) {
 export default function SettingsDialog({ open, settings, onClose, onSaved }) {
   const [managers, setManagers] = useState([])
   const [subnets, setSubnets] = useState([])
+  const [allowed, setAllowed] = useState([])
   const [error, setError] = useState(null)
   const [saving, setSaving] = useState(false)
 
@@ -68,6 +69,7 @@ export default function SettingsDialog({ open, settings, onClose, onSaved }) {
     if (open) {
       setManagers(settings?.managers || [])
       setSubnets(settings?.subnets || [])
+      setAllowed(settings?.allowed || [])
       setError(null)
     }
   }, [open, settings])
@@ -75,7 +77,7 @@ export default function SettingsDialog({ open, settings, onClose, onSaved }) {
   const save = async () => {
     setSaving(true)
     try {
-      onSaved(await saveSettings({ managers, subnets }))
+      onSaved(await saveSettings({ managers, subnets, allowed }))
     } catch (err) {
       setError(err.message)
     } finally {
@@ -86,7 +88,7 @@ export default function SettingsDialog({ open, settings, onClose, onSaved }) {
   const install = settings?.install
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle sx={{ fontWeight: 700 }}>Scan settings</DialogTitle>
+      <DialogTitle sx={{ fontWeight: 700 }}>Settings</DialogTitle>
       <DialogContent dividers>
         <Typography sx={{ fontSize: 13, color: MUTED, mb: 2.5 }}>
           The scan finds managers on this server's own networks by broadcast. Broadcasts do not cross
@@ -107,6 +109,14 @@ export default function SettingsDialog({ open, settings, onClose, onSaved }) {
           items={subnets}
           onChange={setSubnets}
           validate={checkCidr}
+        />
+        <ListEditor
+          title="Allowed LANforges"
+          help="When this list has entries, only these IPs can be installed on, moved or have their realm changed from this page; every other LANforge is show only. Empty: all of them."
+          placeholder="LANforge IP, e.g. 192.168.204.24"
+          items={allowed}
+          onChange={setAllowed}
+          validate={(v) => (IP_RE.test(v) ? null : 'Enter an IP address')}
         />
         <Alert severity={install?.available ? 'success' : 'warning'} sx={{ mt: 1 }}>
           {install?.available

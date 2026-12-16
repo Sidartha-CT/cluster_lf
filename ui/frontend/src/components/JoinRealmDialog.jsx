@@ -10,41 +10,13 @@ import MenuItem from '@mui/material/MenuItem'
 import TextField from '@mui/material/TextField'
 import Typography from '@mui/material/Typography'
 
+import Checkbox from '@mui/material/Checkbox'
+import FormControlLabel from '@mui/material/FormControlLabel'
+
+import { idProblem, joinableManagers, needsMakeResource, suggestIds, unchangedIn } from '../lib/realm.js'
 import { INK, LINE, MUTED } from '../lib/ui.js'
 
-const MAX_ID = 511
 const TIMEOUTS = [[180, '3 minutes'], [300, '5 minutes'], [600, '10 minutes']]
-
-const idOf = (eid) => Number(String(eid).split('.')[1])
-
-/** A resource ID per LANforge: keep the current one when it is free in the target realm, else the lowest free one. */
-function suggestIds(resources, target) {
-  const used = new Set(target?.used_ids || [])
-  const taken = new Set()
-  const out = {}
-  for (const r of resources) {
-    const current = idOf(r.eid)
-    const alreadyThere = target && r.managerIp === target.ip
-    let id = current
-    if (!alreadyThere && (used.has(id) || taken.has(id))) {
-      id = 2
-      while (id <= MAX_ID && (used.has(id) || taken.has(id))) id += 1
-    }
-    taken.add(id)
-    out[r.key] = id <= MAX_ID ? String(id) : ''
-  }
-  return out
-}
-
-/** What is wrong with the resource ID typed for r, or ''. */
-function idProblem(r, value, target, ids) {
-  const id = Number(value)
-  if (!/^\d+$/.test(String(value)) || id < 1 || id > MAX_ID) return `1 to ${MAX_ID}`
-  const itsOwn = target && r.managerIp === target.ip && idOf(r.eid) === id
-  if (!itsOwn && (target?.used_ids || []).includes(id)) return `Taken in realm ${target.realm}`
-  if (Object.entries(ids).some(([k, v]) => k !== r.key && Number(v) === id)) return 'Used twice'
-  return ''
-}
 
 /**
  * Move the selected LANforges (with a ready lf-auxmgt agent) into another manager's realm.
@@ -52,26 +24,28 @@ function idProblem(r, value, target, ids) {
  * the new manager; if it doesn't show up in time, it goes back to its old realm by itself.
  */
 export default function JoinRealmDialog({ open, resources, managers, onCancel, onConfirm, busy }) {
-  const targets = useMemo(
-    () => managers.filter((m) => m.reachable && m.realm != null && m.realm !== 255),
-    [managers],
-  )
+  const targets = useMemo(() => joinableManagers(managers), [managers])
   const [targetIp, setTargetIp] = useState('')
+  const [allowMode, setAllowMode] = useState(false)
   const [ids, setIds] = useState({})
   const [timeout, setTimeoutSec] = useState(300)
   const target = targets.find((m) => m.ip === targetIp) || null
 
   useEffect(() => {
-    if (open) setTargetIp((ip) => (targets.some((m) => m.ip === ip) ? ip : ''))
+    if (open) {
+      setTargetIp((ip) => (targets.some((m) => m.ip === ip) ? ip : ''))
+      setAllowMode(false)
+    }
   }, [open, targets])
   useEffect(() => {
     if (open) setIds(suggestIds(resources, target))
   }, [open, resources, target]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const problems = Object.fromEntries(resources.map((r) => [r.key, target ? idProblem(r, ids[r.key] ?? '', target, ids) : '']))
-  const unchanged = (r) => target && r.managerIp === target.ip && idOf(r.eid) === Number(ids[r.key])
+  const problems = Object.fromEntries(resources.map((r) => [r.key, idProblem(r, ids[r.key] ?? '', target, ids)]))
+  const unchanged = (r) => unchangedIn(r, target, ids[r.key])
   const toSend = resources.filter((r) => !unchanged(r))
-  const ok = target && toSend.length > 0 && resources.every((r) => !problems[r.key])
+  const standalone = resources.filter(needsMakeResource)
+  const ok = target && toSend.length > 0 && resources.every((r) => !problems[r.key]) && (!standalone.length || allowMode)
 
   return (
     <Dialog open={open} onClose={onCancel} maxWidth="sm" fullWidth>
@@ -110,7 +84,8 @@ export default function JoinRealmDialog({ open, resources, managers, onCancel, o
                   <Box sx={{ flex: 1, minWidth: 0 }}>
                     <Typography variant="body2" sx={{ fontWeight: 600, color: INK }} noWrap>{r.hostname}</Typography>
                     <Typography variant="caption" color="text.secondary">
-                      now {r.eid} in realm {managers.find((m) => m.ip === r.managerIp)?.realm ?? '?'} · {r.ip}
+                      now {r.eid} in realm {managers.find((m) => m.ip === r.managerIp)?.realm ?? '?'}
+                      {needsMakeResource(r) ? ' · stand-alone' : ''} · {r.ip}
                     </Typography>
                   </Box>
                   <Typography variant="body2" color="text.secondary">1.</Typography>
@@ -129,6 +104,19 @@ export default function JoinRealmDialog({ open, resources, managers, onCancel, o
             >
               {TIMEOUTS.map(([s, label]) => <MenuItem key={s} value={s}>{label}</MenuItem>)}
             </TextField>
+            {standalone.length > 0 && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                <FormControlLabel
+                  control={<Checkbox size="small" checked={allowMode} onChange={(e) => setAllowMode(e.target.checked)} />}
+                  label={<b>Turn {standalone.length} stand-alone LANforge{standalone.length === 1 ? '' : 's'} into resources</b>}
+                />
+                <Typography variant="body2">
+                  {standalone.map((r) => r.hostname).join(', ')} {standalone.length === 1 ? 'is' : 'are'} in &apos;both&apos; mode
+                  (its own manager). Each is refused if anything is joined to it, and goes back to &apos;both&apos; mode
+                  if the new manager isn&apos;t reached in time.
+                </Typography>
+              </Alert>
+            )}
           </>
         )}
 
@@ -143,7 +131,8 @@ export default function JoinRealmDialog({ open, resources, managers, onCancel, o
         <Button onClick={onCancel}>Cancel</Button>
         <Button
           variant="contained" disabled={busy || !ok}
-          onClick={() => onConfirm(toSend.map((r) => ({ key: r.key, ip: r.ip, realm: target.realm, resource: Number(ids[r.key]) })), timeout)}
+          onClick={() => onConfirm(toSend.map((r) => ({ key: r.key, ip: r.ip, realm: target.realm, resource: Number(ids[r.key]),
+            make_resource: needsMakeResource(r) })), timeout)}
         >
           Join realm {target ? target.realm : ''}{toSend.length ? ` (${toSend.length})` : ''}
         </Button>

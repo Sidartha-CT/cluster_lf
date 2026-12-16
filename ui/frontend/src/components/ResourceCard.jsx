@@ -6,6 +6,7 @@ import Paper from '@mui/material/Paper'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
 
+import { modeOf } from '../lib/realm.js'
 import { FAINT, INK, LINE, MUTED } from '../lib/ui.js'
 
 const STATUS_DOT = { success: '#2E7D32', info: '#1565C0', warning: '#ED6C02', error: '#D32F2F', default: '#9CA3AF' }
@@ -35,6 +36,7 @@ export default function ResourceCard({ r, state, selected, onToggle, onShowLog, 
   const m = agent?.mgmt_station
   const link = agent?.manager_links?.[0]
   const viaStation = link && m && link.local === m.ip
+  const { mode, inferred } = modeOf(r)
 
   return (
     <Paper
@@ -64,7 +66,15 @@ export default function ResourceCard({ r, state, selected, onToggle, onShowLog, 
 
       {/* title */}
       <Box sx={{ pr: 3.5, minWidth: 0 }}>
-        <Typography sx={{ fontSize: 16, fontWeight: 700, color: INK, lineHeight: 1.2 }}>{r.eid}</Typography>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+          <Typography sx={{ fontSize: 16, fontWeight: 700, color: INK, lineHeight: 1.2 }}>{r.eid}</Typography>
+          <Tooltip title={inferred ? 'Setup mode (from the scan; lf-auxmgt reads the real one)' : 'Setup mode (config.values)'}>
+            <Chip label={r.standalone ? `${mode} · realm ${r.realm ?? '?'}` : mode} size="small" variant="outlined"
+              sx={{ height: 18, fontSize: 10.5, fontWeight: 600, color: mode === 'resource' ? MUTED : '#8A4B00',
+                borderColor: mode === 'resource' ? LINE : '#F0C38A', borderStyle: inferred ? 'dashed' : 'solid',
+                '& .MuiChip-label': { px: 0.75 } }} />
+          </Tooltip>
+        </Box>
         <Typography sx={{ fontSize: 12.5, color: MUTED }} noWrap title={r.hostname}>{r.hostname}</Typography>
       </Box>
 
@@ -92,7 +102,8 @@ export default function ResourceCard({ r, state, selected, onToggle, onShowLog, 
             </Line>
             <Line label="Link">
               {link ? <>{link.manager} <span style={{ color: MUTED }}>via {viaStation ? 'Aux station' : link.local}</span></>
-                : <span style={{ color: '#D32F2F' }}>not linked</span>}
+                : mode !== 'resource' ? <span style={{ color: MUTED }}>its own manager</span>
+                  : <span style={{ color: '#D32F2F' }}>not linked</span>}
             </Line>
           </>
         ) : (
@@ -101,6 +112,10 @@ export default function ResourceCard({ r, state, selected, onToggle, onShowLog, 
           </Typography>
         )}
       </Box>
+
+      {state.locked && agent && (
+        <Typography sx={{ fontSize: 11.5, color: '#8A4B00', mt: -0.5 }}>Not in the allow-list: show only</Typography>
+      )}
 
       {hasLog && (
         <Button size="small" onClick={(e) => { e.stopPropagation(); onShowLog(r) }}

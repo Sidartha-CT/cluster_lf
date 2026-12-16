@@ -41,12 +41,24 @@ export function installFor(resource, installJobs) {
  *   action: 'move' (has a ready agent), 'install' (no agent yet), or null (not selectable)
  */
 export function resourceState(resource, job, install) {
+  const state = baseState(resource, job, install)
+  if (resource.allowed === false && state.action) {
+    return { ...state, action: null, locked: true, note: 'Not in the allow-list (Settings): show only' }
+  }
+  return state
+}
+
+function baseState(resource, job, install) {
   if (resource.phantom) return { label: 'Offline', color: 'default', action: null, note: 'Not connected to its manager' }
   if (install && (install.state === 'queued' || install.state === 'running')) {
     return { label: install.state === 'queued' ? 'Queued' : 'Installing', color: 'info', busy: true, action: null,
       note: install.log?.at(-1)?.msg || 'Installing lf-auxmgt' }
   }
   if (!resource.ip) return { label: 'No IP', color: 'default', action: null, note: 'The manager reports no control IP' }
+  if (resource.standalone && resource.joined > 0) {
+    return { label: resource.agent ? 'Ready' : 'Its own manager', color: resource.agent ? 'success' : 'default', action: null,
+      note: `${resource.joined} device${resource.joined === 1 ? ' is' : 's are'} joined to it: a working manager, show only` }
+  }
   if (resource.reach === 'unreachable') {
     return { label: 'Unreachable', color: 'warning', action: null, note: `This UI host has no route to ${resource.ip}` }
   }
