@@ -41,6 +41,8 @@ UNIT_DIR=/etc/systemd/system
 # lf-scripts/<file> -> <lanforge-scripts>/<path>
 OVERLAY="create_station.py:py-scripts/create_station.py station_profile.py:py-json/station_profile.py"
 BACKUP_SUFFIX=".orig-cluster_lf"
+# What the UI copies to a resource when it installs lf-auxmgt from the page.
+AGENT_BUNDLE="setup.sh agent/lf_auxmgt_agent.py agent/lf-auxmgt.service agent/lf-auxmgt.conf.example lf-scripts/create_station.py lf-scripts/station_profile.py"
 
 # ------------------------------------------------------------------ logging
 ERRORS=0
@@ -287,9 +289,18 @@ install_agent() {
 check_ui() {
     log "---- checks for the UI (manager LANforge)"
     check_common
-    for f in ui/backend/server.py ui/frontend/dist/index.html ui/lf-auxmgt-ui.service; do
+    for f in ui/backend/server.py ui/frontend/dist/index.html ui/lf-auxmgt-ui.service $AGENT_BUNDLE; do
         [ -f "$REPO/$f" ] && ok "repo file $f" || missing "repo file $f (incomplete clone? git pull)"
     done
+    # "Install lf-auxmgt" in the page logs in to resources with a password over SSH.
+    if python3 -c "import paramiko" 2>/dev/null; then
+        ok "python3 module 'paramiko' (for installing lf-auxmgt from the page)"
+    elif command -v sshpass >/dev/null; then
+        ok "sshpass (for installing lf-auxmgt from the page)"
+    else
+        warn "neither python3 'paramiko' nor 'sshpass' found: the page's 'Install lf-auxmgt' will not work" \
+             "until one is installed (dnf install python3-paramiko). Everything else works."
+    fi
     if [ -f "$LF_HOME/config.values" ]; then
         local mode
         mode=$(awk '$1=="mode"{print $2}' "$LF_HOME/config.values")
@@ -314,9 +325,15 @@ install_ui() {
     cp "$REPO/ui/backend/server.py" "$UI_DEST/backend/" || die "could not copy the backend"
     rm -rf "$UI_DEST/frontend/dist"
     cp -r "$REPO/ui/frontend/dist" "$UI_DEST/frontend/dist" || die "could not copy the web page"
+    rm -rf "$UI_DEST/agent-bundle"
+    for f in $AGENT_BUNDLE; do
+        mkdir -p "$UI_DEST/agent-bundle/$(dirname "$f")"
+        cp "$REPO/$f" "$UI_DEST/agent-bundle/$f" || die "could not copy $f"
+    done
     chown -R lanforge:lanforge "$UI_DEST"
     chmod 700 "$UI_DEST/backend/data"
-    ok "UI -> $UI_DEST (saved networks in backend/data are kept)"
+    ok "UI -> $UI_DEST (saved networks and settings in backend/data are kept)"
+    ok "agent files -> $UI_DEST/agent-bundle (for 'Install lf-auxmgt' in the page)"
     open_port "$UI_PORT"
     cp "$REPO/ui/lf-auxmgt-ui.service" "$UNIT_DIR/lf-auxmgt-ui.service" || die "could not install the service file"
     systemctl daemon-reload
@@ -396,8 +413,8 @@ remove() {
             if [ "$opt" = "--purge" ]; then
                 rm -rf "$UI_DEST"; ok "lf-auxmgt-ui and $UI_DEST removed"
             else
-                rm -rf "$UI_DEST/backend/server.py" "$UI_DEST/frontend"
-                ok "lf-auxmgt-ui removed; kept the saved networks in $UI_DEST/backend/data (--purge removes them)"
+                rm -rf "$UI_DEST/backend/server.py" "$UI_DEST/frontend" "$UI_DEST/agent-bundle"
+                ok "lf-auxmgt-ui removed; kept the saved networks and settings in $UI_DEST/backend/data (--purge removes them)"
             fi ;;
         *) die "remove what? ./setup.sh remove agent|ui" ;;
     esac

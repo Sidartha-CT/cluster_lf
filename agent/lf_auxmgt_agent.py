@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -192,8 +192,9 @@ def manager_links():
 
 
 class Agent:
-    def __init__(self, config):
+    def __init__(self, config, config_path=None):
         self.config = config
+        self.config_path = config_path        # /etc/lf-auxmgt.conf: realm/resource are saved here
         self.lock = threading.Lock()          # one job (boot or switch) at a time
         self.boot = {"state": "starting", "phase": "", "message": "", "updated": time.time()}
         self.job = None
@@ -441,25 +442,41 @@ class Agent:
                 if s["aux_mgt"] and s["name"] != "sta0000":
                     self.delete_station(s["name"])
 
+        # The network this box was last moved to (Move to network) first, so a box without
+        # eth0 comes back where its manager is; then the default network.
+        candidates = []
+        last = self.load_last_network()
+        if last:
+            candidates.append(("last network", last))
         d = self.config["default_station"]
-        if str(d.get("security") or "open").lower() != "open" and not d.get("password"):
-            raise RuntimeError("No password for the default network {}: set default_station.password in "
-                               "/etc/lf-auxmgt.conf (or re-run ./setup.sh agent --password ...)".format(d.get("ssid")))
-        radio = str(d.get("radio") or "auto").strip()
-        self.set_boot("running", "station", "creating {} on {}".format(d["ssid"], radio))
-        if not self.create_station(radio, d["ssid"], d.get("password"), d.get("security"),
-                                   STATION_START_IDS[0], aux=True, bssid=d.get("bssid")):
-            raise RuntimeError("create_station.py failed for the default station")
-        s = self.station("sta0000")
-        if not (s and s["ip"] and s["aux_mgt"]):
-            raise RuntimeError("Default station sta0000 is not up with Aux mgt and an IP: {}".format(s))
-        self.step("Default management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+        if not last or last.get("ssid") != d.get("ssid"):
+            candidates.append(("default network", d))
+        errors = []
+        for what, net in candidates:
+            if str(net.get("security") or "open").lower() != "open" and not net.get("password"):
+                errors.append("no password for {}".format(net.get("ssid")))
+                continue
+            radio = str(net.get("radio") or "auto").strip()
+            self.set_boot("running", "station", "creating {} on {}".format(net["ssid"], radio))
+            self.step("Creating the management station on the {} {} ({})".format(what, net["ssid"], radio))
+            if self.station("sta0000"):
+                self.delete_station("sta0000")
+            ok = self.create_station(radio, net["ssid"], net.get("password"), net.get("security"),
+                                     STATION_START_IDS[0], aux=True, bssid=net.get("bssid"))
+            s = self.station("sta0000")
+            if ok and s and s["ip"] and s["aux_mgt"]:
+                self.step("Management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+                return
+            errors.append("{} did not come up".format(net["ssid"]))
+            self.step("The station on {} did not come up".format(net["ssid"]), logging.WARNING)
+        raise RuntimeError("No management station: " + "; ".join(errors))
 
     def boot_once(self, _request=None):
         """One pass of the boot steps, inside the current job. Returns True on success."""
         try:
             self.ensure_lanforge()
             self.ensure_cluster()
+            self.resume_pending_realm()
             self.resume_pending_switch()
             self.ensure_mgmt_station()
             self.job.update(state="done", finished=time.time())
@@ -559,6 +576,152 @@ class Agent:
         except RuntimeError as e:
             self.step(str(e), logging.WARNING)
 
+    # ----------------------------------------------------------- saved state (root-only files)
+
+    def state_file(self, name):
+        return os.path.join(self.config.get("state_dir") or "/var/lib/lf-auxmgt", name)
+
+    def write_state(self, name, data):
+        path = self.state_file(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(data, f)
+        os.chmod(path + ".tmp", 0o600)
+        os.replace(path + ".tmp", path)
+
+    def read_state(self, name):
+        try:
+            with open(self.state_file(name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def remove_state(self, name):
+        try:
+            os.remove(self.state_file(name))
+        except OSError:
+            pass
+
+    def save_last_network(self, net):
+        self.write_state("last_network.json", net)
+
+    def load_last_network(self):
+        return self.read_state("last_network.json")
+
+    def save_config(self):
+        """Write realm/resource back to /etc/lf-auxmgt.conf, so every boot keeps them."""
+        if not self.config_path:
+            return
+        try:
+            with open(self.config_path) as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = {}
+        saved.update(realm=self.config.get("realm"), resource=self.config.get("resource"))
+        with open(self.config_path + ".tmp", "w") as f:
+            json.dump(saved, f, indent=2)
+        os.chmod(self.config_path + ".tmp", 0o600)
+        os.replace(self.config_path + ".tmp", self.config_path)
+
+    # ----------------------------------------------------------- join another realm
+
+    def join_realm(self, req):
+        """Move this box to another realm (and resource ID), confirm-or-roll-back:
+
+        1. save the new realm/resource in /etc/lf-auxmgt.conf and run lfconfig; LANforge restarts;
+        2. bring the management station back up on the same network (a new resource ID
+           starts with no ports, and without eth0 that station is the only way out);
+        3. wait up to confirm_timeout for a link to a manager (btserver only links to a
+           manager of its own realm, so a link means it joined);
+        4. not linked in time: put the old realm/resource back the same way.
+        A pending change is saved, so a reboot on the way still finishes or rolls back.
+        """
+        realm, resource = int(req["realm"]), int(req["resource"])
+        timeout = int(req.get("confirm_timeout") or 300)
+        try:
+            cv = read_config_values()
+            if cv.get("mode") != "resource":
+                raise RuntimeError("this LANforge is in '{}' mode, not 'resource'".format(cv.get("mode")))
+            old = {"realm": int(cv["realm"]), "resource": int(cv["first_client"])}
+            self.step("Join realm {} as resource {} (now realm {}, resource {})".format(
+                realm, resource, old["realm"], old["resource"]))
+            if old == {"realm": realm, "resource": resource}:
+                self.job.update(state="done", phase="done", finished=time.time())
+                self.step("Already in realm {} as resource {}".format(realm, resource))
+                return
+            mgmt = self.mgmt_station()
+            if mgmt and not self.load_last_network():
+                d = self.config["default_station"]
+                if mgmt.get("ssid") and mgmt["ssid"] != d.get("ssid"):
+                    self.step("The current management network {} was not set up by lf-auxmgt; after the restart "
+                              "the station is recreated on a known network".format(mgmt["ssid"]), logging.WARNING)
+            deadline = time.time() + timeout
+            self.write_state("pending_realm.json", {"old": old, "new": {"realm": realm, "resource": resource},
+                                                    "deadline": deadline})
+            self.job["phase"] = "reconfiguring"
+            self.config.update(realm=realm, resource=resource)
+            self.save_config()
+            try:
+                self.ensure_cluster()
+                self.job["phase"] = "station"
+                self.ensure_mgmt_station()
+            except Exception as e:
+                self.step("Realm change failed: {}".format(e), logging.ERROR)
+                self._realm_roll_back(old)
+                raise RuntimeError("could not join realm {}; rolled back".format(realm))
+            self.confirm_realm(old, realm, deadline)
+            self.job.update(state="done", phase="done", finished=time.time())
+            self.step("Done: this LANforge is now resource 1.{} in realm {}".format(resource, realm))
+        except Exception as e:
+            self.step("Join realm failed: {}".format(e), logging.ERROR)
+            self.job.update(state="failed", phase="failed", finished=time.time())
+        finally:
+            if self.job.get("state") == "running":
+                self.job.update(state="failed", finished=time.time())
+            self.set_boot("ready", "done", "")
+
+    def confirm_realm(self, old, realm, deadline):
+        self.job["phase"] = "confirming"
+        self.job["confirm_deadline"] = deadline
+        self.step("Waiting up to {} min for a manager of realm {}".format(
+            round(max(deadline - time.time(), 0) / 60, 1), realm))
+        if not wait_until(lambda: bool(manager_links()), max(deadline - time.time(), 0), interval=5, what="manager link"):
+            self.step("No manager of realm {} in time: going back".format(realm), logging.ERROR)
+            self._realm_roll_back(old)
+            raise RuntimeError("no manager of realm {} reached; rolled back to realm {}".format(realm, old["realm"]))
+        self.step("Joined manager {} (realm {})".format(manager_links()[0]["manager"], realm))
+        self.remove_state("pending_realm.json")
+
+    def _realm_roll_back(self, old):
+        self.job["phase"] = "rolling back"
+        self.config.update(realm=old["realm"], resource=old["resource"])
+        self.save_config()
+        try:
+            self.ensure_cluster()
+            self.ensure_mgmt_station()
+            if wait_until(lambda: bool(manager_links()), 180, interval=5, what="manager link"):
+                self.step("Back in realm {} as resource {}: manager {} reached".format(
+                    old["realm"], old["resource"], manager_links()[0]["manager"]))
+            else:
+                self.step("Back in realm {} as resource {}, no manager link yet".format(old["realm"], old["resource"]),
+                          logging.WARNING)
+        finally:
+            self.remove_state("pending_realm.json")
+
+    def resume_pending_realm(self):
+        """At boot: finish a realm change that was waiting for its manager when the box restarted."""
+        pending = self.read_state("pending_realm.json")
+        if not pending:
+            return
+        self.set_boot("running", "resume", "finishing an interrupted realm change")
+        self.step("Resuming an interrupted change to realm {}".format(pending["new"]["realm"]))
+        self.ensure_mgmt_station()
+        deadline = max(pending.get("deadline", 0), time.time() + 120)
+        try:
+            self.confirm_realm(pending["old"], pending["new"]["realm"], deadline)
+        except RuntimeError as e:
+            self.step(str(e), logging.WARNING)
+
     def set_station(self, name, up, aux):
         """Admin up/down and Aux mgt on/off in one set_port."""
         flags = (0 if up else IF_DOWN_FLAG) | ((AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if aux else 0)
@@ -630,6 +793,9 @@ class Agent:
             self.step("Waiting up to {} min for the manager over the new network".format(round(timeout / 60, 1)))
             self.confirm_or_roll_back(old, new_name, deadline, ssid)
 
+            self.save_last_network({"ssid": ssid, "password": req.get("password") or "",
+                                    "security": req.get("security") or "open", "bssid": req.get("bssid"),
+                                    "radio": radio, "name": req.get("dut_name") or ssid})
             self.job.update(state="done", phase="done", finished=time.time())
             self.step("Done: management is now on {} ({})".format(new["eid"], ssid))
         except Exception as e:
@@ -764,6 +930,17 @@ def make_handler(agent):
                 if agent.boot["state"] != "ready":
                     return self.send_json(409, {"error": "agent not ready: " + agent.boot["state"]})
                 job = agent.start_job("switch", agent.switch, body)
+            elif self.path.startswith("/api/realm"):
+                try:
+                    realm, resource = int(body.get("realm")), int(body.get("resource"))
+                except (TypeError, ValueError):
+                    return self.send_json(400, {"error": "realm and resource must be numbers"})
+                if not (1 <= realm <= 254 and 1 <= resource <= 511):
+                    return self.send_json(400, {"error": "realm must be 1-254 (255 never clusters), resource 1-511"})
+                if agent.boot["state"] != "ready":
+                    return self.send_json(409, {"error": "agent not ready: " + agent.boot["state"]})
+                job = agent.start_job("realm", agent.join_realm, {"realm": realm, "resource": resource,
+                                                                   "confirm_timeout": body.get("confirm_timeout")})
             elif self.path.startswith("/api/reapply"):
                 job = agent.start_job("boot", agent.boot_once, {})
             else:
@@ -784,7 +961,7 @@ def main():
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     config = load_config(args.config)
-    agent = Agent(config)
+    agent = Agent(config, args.config)
 
     if not args.no_boot:
         threading.Thread(target=agent.boot_sequence, daemon=True).start()

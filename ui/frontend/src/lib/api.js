@@ -15,20 +15,22 @@ async function request(path, options = {}) {
   return body
 }
 
-export const scanNetwork = ({ refresh = false, extra = [] } = {}) =>
-  request(`/api/scan?refresh=${refresh ? 1 : 0}&extra=${encodeURIComponent(extra.join(','))}`)
+const post = (path, body) => request(path, { method: 'POST', body: JSON.stringify(body) })
 
-export const discover = (manager, opts) =>
-  request(`/api/discover?manager=${encodeURIComponent(manager)}`, opts)
+export const scanNetwork = ({ refresh = false } = {}) => request(`/api/scan?refresh=${refresh ? 1 : 0}`)
+
+export const getSettings = () => request('/api/settings')
+export const saveSettings = (settings) => post('/api/settings', settings)
 
 export const listDuts = () => request('/api/duts')
+export const saveDut = (dut) => post('/api/duts', dut)
+export const deleteDut = (name) => request(`/api/duts/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
-export const saveDut = (dut) => request('/api/duts', { method: 'POST', body: JSON.stringify(dut) })
-
-export const deleteDut = (name) =>
-  request(`/api/duts/${encodeURIComponent(name)}`, { method: 'DELETE' })
-
-export const startSwitch = (dut, targets) =>
-  request('/api/switch', { method: 'POST', body: JSON.stringify({ dut, targets }) })
-
+export const startSwitch = (dut, targets) => post('/api/switch', { dut, targets })
+export const startRealm = (targets, confirmTimeout) =>
+  post('/api/realm', { targets, confirm_timeout: confirmTimeout })
 export const getJob = (ip) => request(`/api/job?ip=${encodeURIComponent(ip)}`)
+
+export const startInstall = (body) => post('/api/install', body)
+export const getInstall = (id) => request(`/api/install?id=${encodeURIComponent(id)}`)
+export const listInstalls = () => request('/api/install')

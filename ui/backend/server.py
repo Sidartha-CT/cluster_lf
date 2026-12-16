@@ -2,8 +2,14 @@
 """
 lf-auxmgt UI backend: serves the built frontend and a small JSON API.
 
-  GET    /api/scan[?refresh=1&extra=ip,ip]  every LANforge manager on this box's networks (UDP
-                                     discovery, as the LANforge GUI does) with its realm and resources
+  GET    /api/scan[?refresh=1]        every LANforge manager found by UDP discovery (broadcast on
+                                     this box's networks + unicast to the saved extra subnets) and
+                                     the saved managers, with realm, resources and agent/reachability
+  GET    /api/settings                saved extra managers and subnets, and whether installing works
+  POST   /api/settings                {managers: [ip], subnets: [cidr]} -> save (replaces both lists)
+  POST   /api/install                 {manager, eids: [...], user, password, network} -> install job
+  POST   /api/realm                   {targets: [{ip, realm, resource}], confirm_timeout} -> join realm
+  GET    /api/install?id=<id>         an install job's progress and log
   GET    /api/discover?manager=<ip>   the manager's resources + each one's lf-auxmgt agent status
   GET    /api/duts                    saved DUTs (passwords not returned)
   POST   /api/duts                    create or update a DUT (by name)
@@ -17,15 +23,19 @@ neither sends CORS headers, so everything goes through here.
 Run:  python3 server.py [--port 5190]
 """
 import argparse
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import shlex
+import shutil
 import socket
 import struct
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -36,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.normpath(os.path.join(HERE, "..", "frontend", "dist"))
 DATA_DIR = os.path.join(HERE, "data")
 DUTS_FILE = os.path.join(DATA_DIR, "duts.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 
 AGENT_PORT = 8095
 LF_PORT = 8080
@@ -44,6 +55,8 @@ SECURITIES = ("open", "wpa", "wpa2", "wpa3")
 BANDS = (2.4, 5, 6)
 
 duts_lock = threading.Lock()
+settings_lock = threading.Lock()
+MAX_SUBNET_HOSTS = 4096          # per subnet: /20 or smaller, so a scan stays a few thousand packets
 
 # LANforge UDP discovery (btbits server: main.cc handleUdpDiscovery, gui_msgs.h udp_discovery_pkt).
 # A manager answers a GUI discovery broadcast on its GUI port from any realm, with its
@@ -110,6 +123,51 @@ def clean_dut(body, existing=None):
             "security": security, "bands": bands, "bssid": bssid}
 
 
+# --------------------------------------------------------------------------- settings store
+# Managers added by IP and extra subnets to scan, saved here so everyone using the page
+# sees the same list.
+
+def read_settings():
+    try:
+        with open(SETTINGS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    return {"managers": list(data.get("managers") or []), "subnets": list(data.get("subnets") or [])}
+
+
+def write_settings(settings):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(settings, f, indent=2)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def clean_settings(body):
+    managers, subnets = [], []
+    for ip in body.get("managers") or []:
+        ip = str(ip).strip()
+        if not HOST_RE.match(ip):
+            raise ValueError("'{}' is not an IP address or hostname".format(ip))
+        if ip not in managers:
+            managers.append(ip)
+    for cidr in body.get("subnets") or []:
+        try:
+            net = ipaddress.ip_network(str(cidr).strip(), strict=False)
+        except ValueError:
+            raise ValueError("'{}' is not a subnet like 192.168.60.0/24".format(cidr))
+        if net.version != 4:
+            raise ValueError("Only IPv4 subnets can be scanned ({})".format(cidr))
+        if net.num_addresses > MAX_SUBNET_HOSTS:
+            raise ValueError("{} is too large: use /20 or smaller (at most {} addresses)".format(net, MAX_SUBNET_HOSTS))
+        if str(net) not in subnets:
+            subnets.append(str(net))
+    if len(managers) > 64 or len(subnets) > 32:
+        raise ValueError("At most 64 managers and 32 subnets")
+    return {"managers": managers, "subnets": subnets}
+
+
 # --------------------------------------------------------------------------- LANforge / agents
 
 def lf_entries(response, list_key, single_key):
@@ -131,6 +189,27 @@ def agent_status(ip):
     except (requests.RequestException, ValueError):
         pass
     return None
+
+
+def probe_resource(ip):
+    """(agent status or None, reach) for a resource LANforge, where reach is
+    "ok"          this box reached it (the agent answered, or its port was closed),
+    "unreachable" no route / no answer from this box: not the same as "no agent"."""
+    try:
+        with socket.create_connection((ip, AGENT_PORT), timeout=2):
+            pass
+    except ConnectionRefusedError:
+        return None, "ok"                     # host answered: just no agent on that port
+    except OSError:
+        # The agent port may be firewalled: the LANforge API port tells reachable from not.
+        try:
+            with socket.create_connection((ip, LF_PORT), timeout=2):
+                return None, "ok"
+        except ConnectionRefusedError:
+            return None, "ok"
+        except OSError:
+            return None, "unreachable"
+    return agent_status(ip), "ok"
 
 
 def manager_realm(manager):
@@ -167,8 +246,23 @@ def broadcast_addresses():
     return list(dict.fromkeys(targets))
 
 
-def udp_discover(seconds=SCAN_SECONDS):
-    """{manager ip: realm} for every manager that answers a LANforge GUI discovery broadcast."""
+def subnet_hosts(subnets):
+    """Every host address of the saved subnets (each at most MAX_SUBNET_HOSTS)."""
+    hosts = []
+    for cidr in subnets:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if net.num_addresses <= MAX_SUBNET_HOSTS:
+            hosts.extend(str(h) for h in (net.hosts() if net.prefixlen < 31 else net))
+    return list(dict.fromkeys(hosts))
+
+
+def udp_discover(seconds=SCAN_SECONDS, subnets=()):
+    """{manager ip: realm} for every manager that answers a LANforge GUI discovery packet.
+    Broadcast on this box's own networks; sent one by one to each address of the saved
+    extra subnets, because routers drop broadcasts but forward unicast packets."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -181,6 +275,13 @@ def udp_discover(seconds=SCAN_SECONDS):
                 sock.sendto(pkt, (target, DISCOVERY_PORT))
             except OSError:
                 pass
+        for i, host in enumerate(subnet_hosts(subnets)):
+            try:
+                sock.sendto(pkt, (host, DISCOVERY_PORT))
+            except OSError:
+                pass
+            if i % 256 == 255:
+                time.sleep(0.02)              # spread a large subnet out a little
         found = {}
         sock.settimeout(0.25)
         end = time.time() + seconds
@@ -214,7 +315,7 @@ def manager_eid_of(manager, resources):
 def manager_summary(ip, realm=None):
     """One scanned manager: its own row plus its LANforge resources (no agent probing)."""
     out = {"ip": ip, "realm": realm, "reachable": False, "hostname": None, "sw_version": None,
-           "eid": None, "resources": []}
+           "eid": None, "resources": [], "used_ids": []}
     try:
         resources = read_resources(ip, timeout=4)
     except (requests.RequestException, ValueError):
@@ -225,34 +326,47 @@ def manager_summary(ip, realm=None):
     if out["realm"] is None:
         out["realm"] = manager_realm(ip)
     mgr_eid = manager_eid_of(ip, resources)
+    # Every resource ID the manager knows (phones and offline boxes too): Join realm must avoid them.
+    out["used_ids"] = sorted({int(str(e).split(".")[1]) for e in resources if str(e).count(".") == 1
+                              and str(e).split(".")[1].isdigit()})
     for eid, info in resources.items():
         if eid == mgr_eid:
             out.update(eid=eid, hostname=info.get("hostname"), sw_version=(info.get("sw version") or "").strip())
         elif is_lanforge(info):
             out["resources"].append({"eid": eid, "hostname": info.get("hostname"), "ip": info.get("ctrl-ip"),
                                      "phantom": bool(info.get("phantom")),
-                                     "sw_version": (info.get("sw version") or "").strip(), "agent": None})
+                                     "sw_version": (info.get("sw version") or "").strip(), "agent": None,
+                                     "reach": None})
     out["resources"].sort(key=lambda r: int(str(r["eid"]).split(".")[1]) if "." in str(r["eid"]) else 0)
     return out
 
 
-def scan(extra=(), refresh=False):
-    """Managers found by UDP discovery, plus any extra IPs given by hand."""
+def scan(refresh=False):
+    """Managers found by UDP discovery, plus the managers saved by IP."""
+    with settings_lock:
+        settings = read_settings()
     with scan_lock:
-        if refresh or time.time() - scan_cache["time"] > SCAN_CACHE_SECONDS:
-            scan_cache.update(time=time.time(), found=udp_discover())
+        key = tuple(settings["subnets"])
+        if refresh or time.time() - scan_cache["time"] > SCAN_CACHE_SECONDS or scan_cache.get("subnets") != key:
+            scan_cache.update(time=time.time(), subnets=key, found=udp_discover(subnets=settings["subnets"]))
         found = dict(scan_cache["found"])
         scanned_at = scan_cache["time"]
     targets = [(ip, realm, False) for ip, realm in found.items()]
-    targets += [(ip, None, True) for ip in extra if ip not in found]
+    targets += [(ip, None, True) for ip in settings["managers"] if ip not in found]
     with ThreadPoolExecutor(max_workers=32) as pool:
         managers = list(pool.map(lambda t: dict(manager_summary(t[0], t[1]), manual=t[2]), targets))
-        # lf-auxmgt agent status of every live resource LANforge (read-only GET)
+        # lf-auxmgt agent status and reachability of every live resource LANforge (read-only)
         live = [r for m in managers for r in m["resources"] if not r["phantom"] and r["ip"]]
-        for row, status in zip(live, pool.map(lambda r: agent_status(r["ip"]), live)):
-            row["agent"] = status
+        for row, (status, reach) in zip(live, pool.map(lambda r: probe_resource(r["ip"]), live)):
+            row["agent"], row["reach"] = status, reach
     managers.sort(key=lambda m: (not m["reachable"], m["realm"] if m["realm"] is not None else 999, m["ip"]))
-    return {"scanned_at": scanned_at, "networks": broadcast_addresses()[1:], "managers": managers}
+    with install_lock:
+        busy = {t["ip"] for j in install_jobs.values() for t in j["targets"] if t["state"] in ("queued", "running")}
+    for m in managers:
+        for r in m["resources"]:
+            r["installing"] = r["ip"] in busy
+    return {"scanned_at": scanned_at, "networks": broadcast_addresses()[1:], "subnets": settings["subnets"],
+            "managers": managers}
 
 
 def discover(manager):
@@ -310,10 +424,282 @@ def start_switch(dut, targets):
         return list(pool.map(one, targets))
 
 
+def start_realm(targets, confirm_timeout):
+    """Ask each agent to join another realm (it rolls back by itself if no manager answers)."""
+    def one(target):
+        ip = target.get("ip")
+        if not (ip and HOST_RE.match(ip)):
+            return {"ip": ip, "ok": False, "error": "bad ip"}
+        body = {"realm": target.get("realm"), "resource": target.get("resource"), "confirm_timeout": confirm_timeout}
+        try:
+            r = requests.post("http://{}:{}/api/realm".format(ip, AGENT_PORT), json=body, timeout=8)
+            payload = r.json()
+            return {"ip": ip, "ok": r.status_code == 202, "error": payload.get("error"), "job": payload.get("job")}
+        except requests.ConnectionError:
+            return {"ip": ip, "ok": False, "error": "lf-auxmgt is not answering on {}:{}".format(ip, AGENT_PORT)}
+        except requests.Timeout:
+            return {"ip": ip, "ok": False, "error": "lf-auxmgt on {} did not answer in time".format(ip)}
+        except (requests.RequestException, ValueError) as e:
+            return {"ip": ip, "ok": False, "error": str(e)}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return list(pool.map(one, targets))
+
+
+# --------------------------------------------------------------------------- install the agent over SSH
+# The page can install lf-auxmgt on resource LANforges of a manager: copy setup.sh, agent/ and
+# lf-scripts/ to ~/cluster_lf on the resource and run "setup.sh agent" there, so it does the same
+# checks and steps as a by-hand install, and its log ([OK]/[MISSING]/...) is shown in the page.
+
+BUNDLE_FILES = ("setup.sh", "agent/lf_auxmgt_agent.py", "agent/lf-auxmgt.service",
+                "agent/lf-auxmgt.conf.example", "lf-scripts/create_station.py", "lf-scripts/station_profile.py")
+REMOTE_DIR = "cluster_lf"                      # relative to the SSH user's home
+INSTALL_WORKERS = 4
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ")
+install_lock = threading.Lock()
+install_jobs = {}                              # id -> job (kept in memory; last 20)
+
+
+def bundle_dir():
+    """Where the agent files are: next to an installed UI (agent-bundle/), or the repo itself."""
+    for d in (os.path.join(HERE, "..", "agent-bundle"), os.path.join(HERE, "..", "..")):
+        d = os.path.normpath(d)
+        if all(os.path.isfile(os.path.join(d, f)) for f in BUNDLE_FILES):
+            return d
+    return None
+
+
+def ssh_method():
+    try:
+        import paramiko  # noqa: F401
+        return "paramiko"
+    except ImportError:
+        pass
+    if all(shutil.which(c) for c in ("sshpass", "ssh", "tar")):
+        return "sshpass"
+    return None
+
+
+def install_capability():
+    reasons = []
+    if not bundle_dir():
+        reasons.append("the agent files are missing next to the UI (run ./setup.sh ui again)")
+    if not ssh_method():
+        reasons.append("this box has no SSH client for password logins: install python3-paramiko or sshpass")
+    return {"available": not reasons, "reason": "; ".join(reasons), "method": ssh_method()}
+
+
+class SshSession:
+    """Copy files to and run commands on a LANforge with a password login."""
+
+    SSH_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"]
+
+    def __init__(self, host, user, password):
+        self.host, self.user, self.password = host, user, password
+        self.method = ssh_method()
+        self.client = None
+
+    def connect(self):
+        if self.method == "paramiko":
+            import paramiko
+            self.client = paramiko.SSHClient()
+            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            self.client.connect(self.host, username=self.user, password=self.password, timeout=15,
+                                banner_timeout=15, auth_timeout=15, allow_agent=False, look_for_keys=False)
+        elif self.method == "sshpass":
+            rc, out = self._ssh("true", timeout=30)
+            if rc != 0:
+                raise RuntimeError(out.strip() or "SSH login failed")
+        else:
+            raise RuntimeError("no SSH client on the UI host (python3-paramiko or sshpass)")
+
+    def _ssh_cmd(self, command):
+        return ["sshpass", "-e", "ssh"] + self.SSH_OPTS + ["{}@{}".format(self.user, self.host), command]
+
+    def _ssh(self, command, timeout=60, stdin=None):
+        proc = subprocess.run(self._ssh_cmd(command), input=stdin, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=timeout,
+                              env=dict(os.environ, SSHPASS=self.password))
+        return proc.returncode, proc.stdout.decode(errors="replace")
+
+    def put_files(self, local_dir, files, remote_dir):
+        if self.method == "paramiko":
+            sftp = self.client.open_sftp()
+            try:
+                for rel in files:
+                    parts = (remote_dir + "/" + os.path.dirname(rel)).strip("/").split("/")
+                    for i in range(1, len(parts) + 1):
+                        try:
+                            sftp.mkdir("/".join(parts[:i]))
+                        except IOError:
+                            pass              # exists
+                    sftp.put(os.path.join(local_dir, rel), remote_dir + "/" + rel)
+                sftp.chmod(remote_dir + "/setup.sh", 0o755)
+            finally:
+                sftp.close()
+        else:
+            tar = subprocess.run(["tar", "-C", local_dir, "-cf", "-"] + list(files), stdout=subprocess.PIPE, check=True)
+            rc, out = self._ssh("mkdir -p {0} && tar -C {0} -xf - && chmod 755 {0}/setup.sh".format(remote_dir),
+                                stdin=tar.stdout)
+            if rc != 0:
+                raise RuntimeError("copying files failed: " + out.strip())
+
+    def run(self, command, on_line, stdin_text=None, timeout=1800):
+        """Run a command, calling on_line for each output line; returns its exit status."""
+        if self.method == "paramiko":
+            chan = self.client.get_transport().open_session()
+            chan.set_combine_stderr(True)
+            chan.settimeout(timeout)
+            chan.exec_command(command)
+            if stdin_text:
+                chan.sendall(stdin_text.encode())
+            chan.shutdown_write()
+            buf = b""
+            while True:
+                data = chan.recv(4096)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    on_line(line.decode(errors="replace"))
+            if buf:
+                on_line(buf.decode(errors="replace"))
+            return chan.recv_exit_status()
+        proc = subprocess.Popen(self._ssh_cmd(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=dict(os.environ, SSHPASS=self.password))
+        if stdin_text:
+            proc.stdin.write(stdin_text.encode())
+        proc.stdin.close()
+        for line in proc.stdout:
+            on_line(line.decode(errors="replace").rstrip("\n"))
+        return proc.wait(timeout=timeout)
+
+    def close(self):
+        if self.client:
+            self.client.close()
+
+
+def line_level(line):
+    if "[MISSING]" in line or "[ ERROR ]" in line:
+        return "error"
+    if "[WARNING]" in line:
+        return "warning"
+    return "info"
+
+
+def run_install_target(t, user, password, network, realm):
+    def log(msg, level="info"):
+        t["log"].append({"time": time.time(), "level": level, "msg": msg})
+
+    t.update(state="running", started=time.time())
+    session = SshSession(t["ip"], user, password)
+    try:
+        bundle = bundle_dir()
+        if not bundle:
+            raise RuntimeError(install_capability()["reason"])
+        log("Connecting to {}@{} ({})".format(user, t["ip"], session.method))
+        session.connect()
+        log("Copying setup.sh, agent/ and lf-scripts/ to ~/{}".format(REMOTE_DIR))
+        session.put_files(bundle, BUNDLE_FILES, REMOTE_DIR)
+
+        args = ["agent", "--resource", str(t["resource"])]
+        if realm is not None:
+            args += ["--realm", str(realm)]
+        if network:
+            args += ["--ssid", network["ssid"], "--security", network["security"]]
+            if network.get("password"):
+                args += ["--password", network["password"]]
+        shown = ["***" if i and args[i - 1] == "--password" else a for i, a in enumerate(args)]
+        sudo = "" if user == "root" else "sudo -S -p '' "
+        command = "cd {} && {}bash setup.sh {}".format(REMOTE_DIR, sudo, " ".join(shlex.quote(a) for a in args))
+        log("Running: {}setup.sh {}".format(sudo.strip() + " " if sudo else "", " ".join(shown)))
+        rc = session.run(command, lambda line: log(STAMP_RE.sub("", line), line_level(line)),
+                         stdin_text=password + "\n" if sudo else None)
+        if rc == 0:
+            t["state"] = "done"
+            log("Installed. The agent's first pass takes 1-3 minutes; the card turns Ready after the next scan.")
+        else:
+            t.update(state="failed", error="setup.sh stopped (exit {}): see the log".format(rc))
+            log(t["error"], "error")
+    except Exception as e:                     # login refused, no route, copy failed, ...
+        t.update(state="failed", error=str(e) or e.__class__.__name__)
+        log(t["error"], "error")
+    finally:
+        session.close()
+        t["finished"] = time.time()
+
+
+def start_install(body):
+    manager = str(body.get("manager") or "").strip()
+    eids = [str(e) for e in body.get("eids") or []]
+    user = str(body.get("user") or "root").strip()
+    password = str(body.get("password") or "lanforge")
+    if not HOST_RE.match(manager):
+        raise ValueError("Unknown manager")
+    if not eids:
+        raise ValueError("Select at least one resource LANforge")
+    if not USER_RE.match(user):
+        raise ValueError("Bad SSH user name")
+    capability = install_capability()
+    if not capability["available"]:
+        raise ValueError("Installing is not possible from this UI host: " + capability["reason"])
+
+    network = None
+    if body.get("network"):
+        with duts_lock:
+            network = next((d for d in read_duts() if d["name"] == body["network"]), None)
+        if not network:
+            raise ValueError("Unknown network '{}'".format(body["network"]))
+
+    # Targets come from the manager's own list, not from the browser.
+    resources = read_resources(manager)
+    mgr_eid = manager_eid_of(manager, resources)
+    realm = manager_realm(manager)
+    with install_lock:
+        busy = {t["ip"] for j in install_jobs.values() for t in j["targets"] if t["state"] in ("queued", "running")}
+    targets = []
+    for eid in eids:
+        info = resources.get(eid)
+        problem = None
+        if not info:
+            problem = "not in {}'s resource list".format(manager)
+        elif eid == mgr_eid or info.get("ctrl-ip") == manager:
+            problem = "is the manager itself"
+        elif not is_lanforge(info):
+            problem = "is not a LANforge"
+        elif info.get("phantom"):
+            problem = "is offline"
+        elif not info.get("ctrl-ip"):
+            problem = "has no control IP"
+        elif info["ctrl-ip"] in busy:
+            problem = "is already being installed"
+        if problem:
+            raise ValueError("{} {}".format(eid, problem))
+        targets.append({"eid": eid, "resource": int(eid.split(".")[1]), "ip": info["ctrl-ip"],
+                        "hostname": info.get("hostname"), "state": "queued", "log": [],
+                        "error": None, "started": None, "finished": None})
+
+    job = {"id": uuid.uuid4().hex[:12], "created": time.time(), "manager": manager, "realm": realm,
+           "user": user, "network": network["name"] if network else "Candela-Office (default)", "targets": targets}
+    with install_lock:
+        install_jobs[job["id"]] = job
+        for old in sorted(install_jobs.values(), key=lambda j: j["created"])[:-20]:
+            install_jobs.pop(old["id"], None)
+
+    def runner():
+        with ThreadPoolExecutor(max_workers=INSTALL_WORKERS) as pool:
+            for t in targets:
+                pool.submit(run_install_target, t, user, password, network, realm)
+    threading.Thread(target=runner, daemon=True).start()
+    return job
+
+
 # --------------------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "lf-auxmgt-ui/0.1"
+    server_version = "lf-auxmgt-ui/0.2"
 
     def log_message(self, fmt, *args):
         pass
@@ -337,10 +723,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         query = parse_qs(url.query)
         if url.path == "/api/scan":
-            extra = [ip.strip() for ip in (query.get("extra") or [""])[0].split(",") if ip.strip()]
-            extra = [ip for ip in extra if HOST_RE.match(ip)][:32]
-            refresh = (query.get("refresh") or ["0"])[0] == "1"
-            return self.send_json(200, scan(extra, refresh))
+            return self.send_json(200, scan((query.get("refresh") or ["0"])[0] == "1"))
+        if url.path == "/api/settings":
+            with settings_lock:
+                return self.send_json(200, dict(read_settings(), install=install_capability()))
+        if url.path == "/api/install":
+            job_id = (query.get("id") or [""])[0]
+            with install_lock:
+                if job_id:
+                    job = install_jobs.get(job_id)
+                    return self.send_json(200, job) if job else self.send_json(404, {"error": "unknown install job"})
+                return self.send_json(200, sorted(install_jobs.values(), key=lambda j: -j["created"]))
         if url.path == "/api/discover":
             manager = (query.get("manager") or [""])[0].strip()
             if not HOST_RE.match(manager):
@@ -388,6 +781,36 @@ class Handler(BaseHTTPRequestHandler):
                 duts = [d for d in duts if d["name"] != original] + [dut]
                 write_duts(sorted(duts, key=lambda d: d["name"].lower()))
             return self.send_json(200, public_dut(dut))
+
+        if path == "/api/settings":
+            try:
+                settings = clean_settings(body)
+            except (ValueError, TypeError) as e:
+                return self.send_json(400, {"error": str(e)})
+            with settings_lock:
+                write_settings(settings)
+            with scan_lock:
+                scan_cache["time"] = 0             # rescan with the new subnets
+            return self.send_json(200, dict(settings, install=install_capability()))
+
+        if path == "/api/install":
+            try:
+                return self.send_json(202, start_install(body))
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            except requests.RequestException as e:
+                return self.send_json(502, {"error": "Could not read the manager's resources ({})".format(
+                    e.__class__.__name__)})
+
+        if path == "/api/realm":
+            targets = body.get("targets") or []
+            if not targets:
+                return self.send_json(400, {"error": "Select at least one LANforge"})
+            ids = [(t.get("realm"), t.get("resource")) for t in targets]
+            if len(set(ids)) != len(ids):
+                return self.send_json(400, {"error": "Two LANforges would get the same resource ID"})
+            timeout = min(max(int(body.get("confirm_timeout") or 300), 60), 1800)
+            return self.send_json(200, {"results": start_realm(targets, timeout)})
 
         if path == "/api/switch":
             with duts_lock:

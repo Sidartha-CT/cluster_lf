@@ -111,16 +111,54 @@ cd cluster_lf
 
 - **Checks:**
   - running as root, with `python3`, `requests`, systemd and the `lanforge` user
-  - the backend and the built page are in the repo
+  - the backend, the built page and the agent files are in the repo
   - port 5190 is free
-- **Installs** into `/home/lanforge/lf-auxmgt-ui`, then enables and starts `lf-auxmgt-ui`.
+  - `[WARNING]` only: python3 `paramiko` or `sshpass` is present. The page's **Install lf-auxmgt** needs one of them, for SSH logins with a password.
+- **Installs** into `/home/lanforge/lf-auxmgt-ui`, including a copy of the agent files (`agent-bundle/`) for installing from the page. Then it enables and starts `lf-auxmgt-ui`.
 - **Waits** until the page answers, then logs the addresses to open: `http://<this box's IP>:5190` and `http://localhost:5190`.
 
 ### Using the page
 
-- The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
-- **Finding LANforges:** the UI finds managers with LANforge's own UDP discovery on port 4002. Broadcasts don't cross routers, so it sees the managers in its own network. Use **Add by IP** for others.
-- **Networks:** networks you add in the page are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/`. They're kept across updates.
+The page shows every manager as a highlighted header, with its resource LANforges as cards underneath.
+**Click cards to select them.** The bar at the bottom then offers what fits the selection:
+
+| Card | What you can do |
+|---|---|
+| **Ready** (lf-auxmgt running) | **Move to network**: pick a saved network; the radio is chosen per LANforge.<br>**Join realm**: move it to another manager's realm, with a new resource ID |
+| **No lf-auxmgt** | **Install lf-auxmgt**: see below |
+| **Unreachable** | nothing: the UI host has no route to that LANforge's IP (it is not the same as "no lf-auxmgt") |
+| **Offline** | nothing: the manager lists it, but it is not connected |
+
+**Join realm from the page:**
+- Select Ready cards, press **Join realm…** and pick the manager to join. Its realm is used.
+- Each LANforge gets a resource ID: its current one if that's free in the new realm, else the lowest free one.
+  IDs already used there (phones and offline boxes included) or typed twice are refused.
+- Each agent saves the new realm and ID, runs lfconfig, restarts LANforge and creates its management station again.
+  If the new manager doesn't see it within the time you pick (5 minutes by default), it goes back to its old realm and ID by itself.
+- A resource finds its manager by broadcast, so it must be on **the same network** as the manager it joins.
+  Join the realm first, then use **Move to network** if they should both move to another network.
+- Only boxes in **resource** mode are changed; the agent refuses a `both`/`manager` box.
+
+**Install lf-auxmgt from the page:**
+- Select cards of one manager, press **Install lf-auxmgt**, and enter the SSH login (`root` / `lanforge` by default). You can also pick the management network, which defaults to Candela-Office.
+- For each LANforge, the UI host:
+  - logs in over SSH;
+  - copies `setup.sh`, `agent/` and `lf-scripts/` to `~/cluster_lf`;
+  - runs `setup.sh agent --resource <its ID> --realm <the manager's realm>`.
+
+  So it does the same checks as installing by hand, and **View log** on the card shows every `[OK]`/`[MISSING]` line.
+- The realm and resource ID stay as they are.
+- A login as `lanforge` uses `sudo`.
+- The SSH host key isn't checked, which is fine on a lab network.
+- The manager itself, offline LANforges and non-LANforge devices are refused.
+
+**Finding LANforges.** The UI finds managers with LANforge's own UDP discovery on port 4002, broadcast on its own networks. Broadcasts don't cross routers, so for LANforges elsewhere open **Settings**:
+- **Managers on other networks:** read directly over HTTP (port 8080) on every scan.
+- **Extra subnets to scan** (for example `192.168.60.0/24`, at most `/20`): the discovery packet is sent to every address in them. Direct packets cross routers.
+
+Both lists are saved on the UI server, so everyone using the page sees them.
+
+**Saved data:** networks and settings are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/` and kept across updates. The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
 
 To update: `git pull && ./setup.sh ui`.
 
@@ -147,7 +185,9 @@ To update: `git pull && ./setup.sh ui`.
 3. If `realm`/`resource` in `/etc/lf-auxmgt.conf` differ from `/home/lanforge/config.values`, runs lfconfig and restarts LANforge.
    It only does this in **resource** mode.
 4. Finishes a network switch that a reboot interrupted (see below).
-5. Keeps the existing Aux mgt station if it has an IP. Otherwise it creates `sta0000` on the default network with Aux mgt + Aux mgt lite.
+5. Finishes a realm change that a reboot interrupted (see below).
+6. Keeps the existing Aux mgt station if it has an IP. Otherwise it creates `sta0000` with Aux mgt + Aux mgt lite:
+   first on the last network it was moved to from the UI, then on the default network.
 
 It retries every 60 seconds until all of this succeeds.
 
@@ -163,6 +203,18 @@ The UI sends one request to the agent (`POST :8095/api/switch`). The agent does 
 
 The pending switch is saved in `/var/lib/lf-auxmgt`, so a reboot during step 3 still finishes or rolls back.
 
+### Joining another realm (from the UI)
+
+The UI sends `POST :8095/api/realm` with the new realm and resource ID. The agent:
+
+1. Checks the box is in **resource** mode, and saves the change as pending in `/var/lib/lf-auxmgt`.
+2. Writes the realm and ID to `/etc/lf-auxmgt.conf`, runs lfconfig and restarts LANforge.
+3. Creates the management station again: a new resource ID has no ports.
+4. Waits for a manager link (5 minutes by default).
+   **Linked:** done. **Not linked, or a step failed:** puts back the old realm and ID the same way, and waits up to 3 minutes for the old manager.
+
+A reboot during step 4 still finishes or rolls back.
+
 ## Changing the UI
 
 ```bash
@@ -174,5 +226,5 @@ npm run build      # rebuild dist/, then commit it
 
 ## Notes
 
-- The agent API on port 8095 has no login. Anyone who can reach it can start a switch, so only use it on a lab network.
+- The agent API on port 8095 has no login. Anyone who can reach it can start a switch or a realm change, so only use it on a lab network.
 - The manager's stored copy of a resource's ports isn't updated when the agent changes stations locally. When a resource reconnects, the manager may push old settings back. This still needs to be tested.

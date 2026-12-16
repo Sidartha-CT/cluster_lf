@@ -1,5 +1,5 @@
 # frontend dependencies (the built page ui/frontend/dist IS committed: LANforges have no Node.js)
-ui/frontend/node_modules/
+ui/frontend/node_modules
 __pycache__/
 *.pyc
 

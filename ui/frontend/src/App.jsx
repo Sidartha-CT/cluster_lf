@@ -4,7 +4,6 @@ import AppBar from '@mui/material/AppBar'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
 import CircularProgress from '@mui/material/CircularProgress'
-import InputAdornment from '@mui/material/InputAdornment'
 import MenuItem from '@mui/material/MenuItem'
 import Paper from '@mui/material/Paper'
 import TextField from '@mui/material/TextField'
@@ -13,35 +12,43 @@ import ToggleButtonGroup from '@mui/material/ToggleButtonGroup'
 import Toolbar from '@mui/material/Toolbar'
 import Typography from '@mui/material/Typography'
 
-import { getJob, listDuts, scanNetwork, startSwitch } from './lib/api.js'
+import {
+  getInstall, getJob, getSettings, listDuts, listInstalls, saveSettings, scanNetwork, startInstall, startRealm, startSwitch,
+} from './lib/api.js'
 import { bandLabel } from './lib/radioChoice.js'
-import { jobFor } from './lib/status.js'
-import ClusterCard, { INK } from './components/ClusterCard.jsx'
+import { installFor, jobFor, resourceState } from './lib/status.js'
+import { INK, MUTED, PAGE_BG } from './lib/ui.js'
+import ClusterSection from './components/ClusterSection.jsx'
 import DutDialog from './components/DutDialog.jsx'
+import InstallDialog from './components/InstallDialog.jsx'
 import JobLogDialog from './components/JobLogDialog.jsx'
-import StandaloneTable from './components/StandaloneTable.jsx'
+import JoinRealmDialog from './components/JoinRealmDialog.jsx'
+import SettingsDialog from './components/SettingsDialog.jsx'
+import StandaloneManagers from './components/StandaloneManagers.jsx'
 import SwitchDialog from './components/SwitchDialog.jsx'
 
 /** The LANforge Manager WebUI's app bar colour, so the two read as one product. */
 const APPBAR_BG = '#303C54'
 const STORE_DUT = 'lfauxmgt.dut'
-const STORE_EXTRA = 'lfauxmgt.extraManagers'
 const STORE_VIEW = 'lfauxmgt.view'
+const OLD_STORE_EXTRA = 'lfauxmgt.extraManagers'     // managers added by IP before they were saved on the server
 const REFRESH_MS = 30000
+
+const barButton = { color: 'white', borderColor: 'rgba(255,255,255,0.45)', '&:hover': { borderColor: 'white' } }
 
 function Stat({ value, label }) {
   return (
-    <Box sx={{ textAlign: 'right' }}>
-      <Typography sx={{ fontSize: 18, fontWeight: 700, lineHeight: 1.1, color: INK }}>{value}</Typography>
-      <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>{label}</Typography>
+    <Box sx={{ textAlign: 'center', minWidth: 64 }}>
+      <Typography sx={{ fontSize: 20, fontWeight: 700, lineHeight: 1.1, color: INK }}>{value}</Typography>
+      <Typography sx={{ fontSize: 11.5, color: MUTED, whiteSpace: 'nowrap' }}>{label}</Typography>
     </Box>
   )
 }
 
-function SectionTitle({ children, count }) {
+function SectionTitle({ children }) {
   return (
-    <Typography variant="overline" sx={{ display: 'block', color: '#6B7280', fontWeight: 700, letterSpacing: 0.8, mb: 1 }}>
-      {children}{count !== undefined ? ` (${count})` : ''}
+    <Typography sx={{ fontSize: 12, fontWeight: 700, color: MUTED, letterSpacing: 1, textTransform: 'uppercase', mb: 1.25 }}>
+      {children}
     </Typography>
   )
 }
@@ -50,36 +57,40 @@ export default function App() {
   const [scan, setScan] = useState(null)
   const [scanning, setScanning] = useState(false)
   const [scanError, setScanError] = useState(null)
-  const [extraIps, setExtraIps] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(STORE_EXTRA) || '[]') } catch { return [] }
-  })
+  const [settings, setSettings] = useState(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [view, setView] = useState(() => localStorage.getItem(STORE_VIEW) || 'clusters')
-  const [addIp, setAddIp] = useState('')
 
   const [duts, setDuts] = useState([])
   const [dutName, setDutName] = useState(() => localStorage.getItem(STORE_DUT) || '')
   const [dutOpen, setDutOpen] = useState(false)
 
   const [selected, setSelected] = useState(() => new Set())
-  const [jobs, setJobs] = useState({})     // resource key -> job started from this page
+  const [jobs, setJobs] = useState({})               // resource key -> agent job started from this page
+  const [installJobs, setInstallJobs] = useState([])  // install jobs on the UI server
   const [switchOpen, setSwitchOpen] = useState(false)
   const [switching, setSwitching] = useState(false)
+  const [realmOpen, setRealmOpen] = useState(false)
+  const [joining, setJoining] = useState(false)
+  const [installOpen, setInstallOpen] = useState(false)
+  const [installing, setInstalling] = useState(false)
+  const [installError, setInstallError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [logKey, setLogKey] = useState(null)
 
   // ------------------------------------------------------------ data
-  const runScan = useCallback(async ({ refresh = false, extra } = {}) => {
+  const runScan = useCallback(async ({ refresh = false } = {}) => {
     setScanning(true)
     try {
-      setScan(await scanNetwork({ refresh, extra: extra ?? extraIps }))
+      setScan(await scanNetwork({ refresh }))
       setScanError(null)
     } catch (err) {
       setScanError(err.message)
     } finally {
       setScanning(false)
     }
-  }, [extraIps])
+  }, [])
 
   const loadDuts = useCallback(async (select) => {
     const list = await listDuts()
@@ -87,11 +98,27 @@ export default function App() {
     if (select !== undefined) setDutName(select || '')
   }, [])
 
-  useEffect(() => { runScan(); loadDuts().catch(() => {}) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    (async () => {
+      try {
+        let s = await getSettings()
+        // Move managers that older versions kept in this browser onto the server, once.
+        const old = JSON.parse(localStorage.getItem(OLD_STORE_EXTRA) || '[]')
+        if (old.length) {
+          s = await saveSettings({ managers: [...new Set([...s.managers, ...old])], subnets: s.subnets })
+          localStorage.removeItem(OLD_STORE_EXTRA)
+        }
+        setSettings(s)
+      } catch { /* the scan shows any server problem */ }
+      runScan()
+    })()
+    loadDuts().catch(() => {})
+    listInstalls().then(setInstallJobs).catch(() => {})
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { localStorage.setItem(STORE_DUT, dutName) }, [dutName])
   useEffect(() => { localStorage.setItem(STORE_VIEW, view) }, [view])
 
-  // Re-read while the page is visible (the UDP broadcast itself is repeated at most once a minute).
+  // Re-read while the page is visible (the UDP discovery itself is repeated at most once a minute).
   useEffect(() => {
     const timer = setInterval(() => { if (document.visibilityState === 'visible') runScan() }, REFRESH_MS)
     return () => clearInterval(timer)
@@ -104,6 +131,11 @@ export default function App() {
   })), [scan])
   const allResources = useMemo(() => managers.flatMap((m) => m.resources), [managers])
   const byKey = useMemo(() => Object.fromEntries(allResources.map((r) => [r.key, r])), [allResources])
+
+  const stateOf = useCallback(
+    (r) => resourceState(r, jobFor(r, jobs), installFor(r, installJobs)),
+    [jobs, installJobs],
+  )
 
   const clusters = managers.filter((m) => m.resources.length > 0)
   const withAgents = clusters.filter((m) => m.resources.some((r) => r.agent))
@@ -118,6 +150,16 @@ export default function App() {
 
   const dut = duts.find((d) => d.name === dutName) || null
   const selectedRows = [...selected].map((k) => byKey[k]).filter(Boolean)
+  const moveRows = selectedRows.filter((r) => stateOf(r).action === 'move')
+  const installRows = selectedRows.filter((r) => stateOf(r).action === 'install')
+
+  // Drop selections that can no longer be acted on (went offline, started installing, ...).
+  useEffect(() => {
+    setSelected((prev) => {
+      const keep = [...prev].filter((k) => byKey[k] && stateOf(byKey[k]).action)
+      return keep.length === prev.size ? prev : new Set(keep)
+    })
+  }, [byKey, stateOf])
 
   const toggle = (r) => setSelected((prev) => {
     const next = new Set(prev)
@@ -125,19 +167,13 @@ export default function App() {
     else next.add(r.key)
     return next
   })
+  const selectMany = (rows, on) => setSelected((prev) => {
+    const next = new Set(prev)
+    rows.forEach((r) => (on ? next.add(r.key) : next.delete(r.key)))
+    return next
+  })
 
-  const addManager = (e) => {
-    e.preventDefault()
-    const ip = addIp.trim()
-    if (!ip) return
-    const next = [...new Set([...extraIps, ip])]
-    setExtraIps(next)
-    localStorage.setItem(STORE_EXTRA, JSON.stringify(next))
-    setAddIp('')
-    runScan({ extra: next })
-  }
-
-  // ------------------------------------------------------------ switching
+  // ------------------------------------------------------------ move to network
   const confirmSwitch = async (targets) => {
     setSwitching(true)
     try {
@@ -150,7 +186,7 @@ export default function App() {
         else failed.push(`${byKey[key]?.hostname || key}: ${res.error}`)
       })
       setJobs((prev) => ({ ...prev, ...started }))
-      setSelected(new Set())
+      selectMany(targets.map(({ key }) => ({ key })), false)
       setSwitchOpen(false)
       setNotice(failed.length ? { severity: 'error', text: `Could not start on ${failed.join('; ')}` } : null)
     } catch (err) {
@@ -161,7 +197,31 @@ export default function App() {
     }
   }
 
-  // Poll running jobs; the resource's IP may change while it moves, so follow the latest scan.
+  // ------------------------------------------------------------ join realm
+  const confirmRealm = async (targets, confirmTimeout) => {
+    setJoining(true)
+    try {
+      const { results } = await startRealm(targets.map(({ ip, realm, resource }) => ({ ip, realm, resource })), confirmTimeout)
+      const started = {}
+      const failed = []
+      results.forEach((res, i) => {
+        const { key } = targets[i]
+        if (res.ok) started[key] = { ...res.job, ip: targets[i].ip }
+        else failed.push(`${byKey[key]?.hostname || key}: ${res.error}`)
+      })
+      setJobs((prev) => ({ ...prev, ...started }))
+      selectMany(targets.map(({ key }) => ({ key })), false)
+      setRealmOpen(false)
+      setNotice(failed.length ? { severity: 'error', text: `Could not start on ${failed.join('; ')}` } : null)
+    } catch (err) {
+      setNotice({ severity: 'error', text: err.message })
+      setRealmOpen(false)
+    } finally {
+      setJoining(false)
+    }
+  }
+
+  // Poll running agent jobs; the resource's IP may change while it moves, so follow the latest scan.
   const runningKey = Object.entries(jobs).filter(([, j]) => j.state === 'running').map(([k]) => k).join(',')
   useEffect(() => {
     if (!runningKey) return undefined
@@ -181,119 +241,149 @@ export default function App() {
     return () => clearInterval(timer)
   }, [runningKey, jobs, byKey, runScan])
 
-  const logResource = logKey ? byKey[logKey] : null
+  // ------------------------------------------------------------ install lf-auxmgt
+  const confirmInstall = async ({ user, password, network }) => {
+    setInstalling(true)
+    setInstallError(null)
+    try {
+      const job = await startInstall({
+        manager: installRows[0].managerIp, eids: installRows.map((r) => r.eid), user, password, network,
+      })
+      setInstallJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
+      selectMany(installRows, false)
+      setInstallOpen(false)
+    } catch (err) {
+      setInstallError(err.message)
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  const activeInstalls = installJobs.filter((j) => j.targets.some((t) => t.state === 'queued' || t.state === 'running'))
+    .map((j) => j.id).join(',')
+  useEffect(() => {
+    if (!activeInstalls) return undefined
+    const timer = setInterval(async () => {
+      const latest = await Promise.all(activeInstalls.split(',').map((id) => getInstall(id).catch(() => null)))
+      let finished = false
+      setInstallJobs((prev) => prev.map((j) => {
+        const next = latest.find((l) => l?.id === j.id)
+        if (next && next.targets.filter((t) => t.state === 'done' || t.state === 'failed').length
+          > j.targets.filter((t) => t.state === 'done' || t.state === 'failed').length) finished = true
+        return next || j
+      }))
+      if (finished) setTimeout(() => runScan(), 3000)
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [activeInstalls, runScan])
+
+  // ------------------------------------------------------------ logs
+  const logOf = useCallback((r) => {
+    const install = installFor(r, installJobs)
+    const job = jobFor(r, jobs)
+    if (install && (!r.agent || !job || install.created > (job.started || 0))) {
+      return { title: `${r.hostname} (${r.eid}): install ${install.state}`, steps: install.log, details: false }
+    }
+    if (job) return { title: `${r.hostname} (${r.eid}): ${job.kind} ${job.state}`, steps: job.steps, details: true }
+    return null
+  }, [installJobs, jobs])
+  const logRow = logKey ? byKey[logKey] : null
+  const log = logRow ? logOf(logRow) : null
 
   // ------------------------------------------------------------ render
+  const extraCount = (settings?.managers?.length || 0) + (settings?.subnets?.length || 0)
   return (
-    <Box sx={{ minHeight: '100vh', bgcolor: '#F4F6FA', pb: selected.size ? 12 : 4 }}>
-      <AppBar position="sticky" sx={{ bgcolor: APPBAR_BG, color: 'white', boxShadow: '0 2px 8px rgba(0,0,0,0.1)' }}>
-        <Toolbar variant="dense" sx={{ minHeight: '52px !important', px: 2, gap: 2 }}>
+    <Box sx={{ minHeight: '100vh', bgcolor: PAGE_BG, pb: selected.size ? 14 : 5 }}>
+      <AppBar position="sticky" sx={{ bgcolor: APPBAR_BG, color: 'white', boxShadow: '0 2px 8px rgba(0,0,0,0.12)' }}>
+        <Toolbar variant="dense" sx={{ minHeight: '56px !important', px: 2.5, gap: 1.5 }}>
           <Box component="img" src="/brand/candela-logo.png" alt="Candela Technologies"
             sx={{ height: 48, width: 'auto', objectFit: 'contain', my: '-15px' }} />
           <Typography variant="h6" component="h1" sx={{ fontWeight: 600, color: 'white', flex: 1 }}>
             LANforge Aux-Mgt
           </Typography>
-          <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.7)', display: { xs: 'none', md: 'block' } }}>
+          <Typography sx={{ fontSize: 12, color: 'rgba(255,255,255,0.7)', display: { xs: 'none', md: 'block' }, mr: 1 }}>
             {scan ? `Scanned ${new Date(scan.scanned_at * 1000).toLocaleTimeString()}` : ''}
-            {scan?.networks?.length ? ` · ${scan.networks.join(', ')}` : ''}
           </Typography>
-          <Button
-            variant="outlined"
-            size="small"
-            onClick={() => runScan({ refresh: true })}
-            disabled={scanning}
-            sx={{ color: 'white', borderColor: 'rgba(255,255,255,0.5)', minWidth: 76 }}
-          >
+          <Button variant="outlined" size="small" onClick={() => runScan({ refresh: true })} disabled={scanning} sx={{ ...barButton, minWidth: 76 }}>
             {scanning ? <CircularProgress size={16} sx={{ color: 'white' }} /> : 'Scan'}
           </Button>
-          <Button variant="outlined" size="small" onClick={() => setDutOpen(true)}
-            sx={{ color: 'white', borderColor: 'rgba(255,255,255,0.5)' }}>
-            Networks
+          <Button variant="outlined" size="small" onClick={() => setDutOpen(true)} sx={barButton}>Networks</Button>
+          <Button variant="outlined" size="small" onClick={() => setSettingsOpen(true)} sx={barButton}>
+            Settings{extraCount ? ` (${extraCount})` : ''}
           </Button>
         </Toolbar>
       </AppBar>
 
-      <Box sx={{ maxWidth: 1680, mx: 'auto', px: { xs: 1.5, md: 3 }, pt: 2.5 }}>
-        {/* filter + totals */}
-        <Paper elevation={0} sx={{ border: 1, borderColor: 'divider', borderRadius: 2, px: 2, py: 1.5, mb: 2.5, display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
-          <TextField
-            size="small"
-            placeholder="Search manager, resource, IP, SSID or realm"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            sx={{ width: { xs: '100%', sm: 340 } }}
-          />
+      <Box sx={{ maxWidth: 1600, mx: 'auto', px: { xs: 1.5, md: 3 }, pt: 2.5 }}>
+        {/* search, filter, totals */}
+        <Paper elevation={0} sx={{ border: 1, borderColor: '#E3E7ED', borderRadius: 3, px: 2.5, py: 1.75, mb: 2, display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+          <TextField size="small" placeholder="Search name, IP, SSID or realm" value={query}
+            onChange={(e) => setQuery(e.target.value)} sx={{ width: { xs: '100%', sm: 300 } }} />
           <ToggleButtonGroup size="small" exclusive value={view} onChange={(_, v) => v && setView(v)}>
-            <ToggleButton value="clusters" sx={{ px: 1.5 }}>Clusters ({clusters.length})</ToggleButton>
-            <ToggleButton value="auxmgt" sx={{ px: 1.5 }}>lf-auxmgt ({withAgents.length})</ToggleButton>
-            <ToggleButton value="all" sx={{ px: 1.5 }}>All managers ({managers.length})</ToggleButton>
+            <ToggleButton value="clusters" sx={{ px: 1.75 }}>Clusters ({clusters.length})</ToggleButton>
+            <ToggleButton value="auxmgt" sx={{ px: 1.75 }}>With lf-auxmgt ({withAgents.length})</ToggleButton>
+            <ToggleButton value="all" sx={{ px: 1.75 }}>All managers ({managers.length})</ToggleButton>
           </ToggleButtonGroup>
           <Box sx={{ flex: 1 }} />
-          <Box sx={{ display: 'flex', gap: 3 }}>
+          <Box sx={{ display: 'flex', gap: 2.5 }}>
             <Stat value={managers.length} label="managers" />
             <Stat value={allResources.filter((r) => !r.phantom).length} label="resources online" />
-            <Stat value={allResources.filter((r) => r.agent).length} label="running lf-auxmgt" />
+            <Stat value={allResources.filter((r) => r.agent).length} label="with lf-auxmgt" />
           </Box>
         </Paper>
+
+        <Typography sx={{ fontSize: 13, color: MUTED, mb: 2, px: 0.5 }}>
+          Click resource cards to select them. <b style={{ color: INK }}>Ready</b> ones can be moved to another network;
+          ones with <b style={{ color: INK }}>no lf-auxmgt</b> can have it installed.
+        </Typography>
 
         {scanError && <Alert severity="error" sx={{ mb: 2 }}>{scanError}</Alert>}
         {notice && <Alert severity={notice.severity} sx={{ mb: 2 }} onClose={() => setNotice(null)}>{notice.text}</Alert>}
         {!scan && scanning && (
           <Box sx={{ textAlign: 'center', py: 10 }}>
             <CircularProgress />
-            <Typography color="text.secondary" sx={{ mt: 2 }}>Looking for LANforge managers on this network…</Typography>
+            <Typography sx={{ mt: 2, color: MUTED }}>Looking for LANforge managers…</Typography>
           </Box>
         )}
 
-        {/* clusters */}
         {scan && (
           <>
-            <SectionTitle count={shownClusters.length}>{view === 'auxmgt' ? 'Clusters with lf-auxmgt' : 'Clusters'}</SectionTitle>
             {shownClusters.length ? (
-              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, mb: 3 }}>
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, mb: 3 }}>
                 {shownClusters.map((m) => (
-                  <ClusterCard
+                  <ClusterSection
                     key={m.ip}
                     manager={m}
-                    jobs={jobs}
+                    stateOf={stateOf}
+                    hasLog={(r) => !!logOf(r)}
                     selected={selected}
                     onToggle={toggle}
+                    onSelectMany={selectMany}
                     onShowLog={(r) => setLogKey(r.key)}
                   />
                 ))}
               </Box>
             ) : (
-              <Typography color="text.secondary" sx={{ mb: 3 }}>
-                {q ? 'Nothing matches the search.' : 'No manager with resource LANforges found.'}
-              </Typography>
+              <Paper elevation={0} sx={{ border: 1, borderColor: '#E3E7ED', borderRadius: 3, p: 4, textAlign: 'center', mb: 3 }}>
+                <Typography sx={{ color: INK, fontWeight: 600 }}>
+                  {q ? 'Nothing matches the search.' : 'No manager with resource LANforges found.'}
+                </Typography>
+              </Paper>
             )}
 
-            {view === 'all' && (
-              <>
-                <SectionTitle count={shownStandalone.length}>Stand-alone managers</SectionTitle>
-                {shownStandalone.length > 0 && <Box sx={{ mb: 3 }}><StandaloneTable managers={shownStandalone} /></Box>}
-              </>
+            {view === 'all' && shownStandalone.length > 0 && (
+              <Box sx={{ mb: 3 }}>
+                <SectionTitle>Managers without resources ({shownStandalone.length})</SectionTitle>
+                <StandaloneManagers managers={shownStandalone} />
+              </Box>
             )}
 
-            <Box component="form" onSubmit={addManager} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 1 }}>
-              <Typography variant="body2" color="text.secondary">
-                Manager on another network? Discovery stays inside this network.
-              </Typography>
-              <TextField
-                size="small"
-                placeholder="Add by IP"
-                value={addIp}
-                onChange={(e) => setAddIp(e.target.value)}
-                sx={{ width: 220, bgcolor: 'background.paper' }}
-                InputProps={{
-                  endAdornment: (
-                    <InputAdornment position="end">
-                      <Button size="small" type="submit" disabled={!addIp.trim()}>Add</Button>
-                    </InputAdornment>
-                  ),
-                }}
-              />
-            </Box>
+            <Typography sx={{ fontSize: 13, color: MUTED, px: 0.5 }}>
+              Missing a manager? The scan covers this server's own network{scan.networks?.length === 1 ? '' : 's'}
+              {scan.networks?.length ? ` (${scan.networks.slice(0, 3).join(', ')}${scan.networks.length > 3 ? ` +${scan.networks.length - 3} more` : ''})` : ''}
+              {scan.subnets?.length ? ` and ${scan.subnets.join(', ')}` : ''}.{' '}
+              <Button size="small" onClick={() => setSettingsOpen(true)} sx={{ fontSize: 13, py: 0 }}>Add managers or subnets</Button>
+            </Typography>
           </>
         )}
       </Box>
@@ -301,58 +391,65 @@ export default function App() {
       {/* action bar */}
       {selected.size > 0 && (
         <Paper
-          elevation={8}
+          elevation={10}
           sx={{
-            position: 'fixed', bottom: 20, left: '50%', transform: 'translateX(-50%)', zIndex: 10,
-            px: 2, py: 1.25, borderRadius: 3, display: 'flex', alignItems: 'center', gap: 2,
-            border: 1, borderColor: 'divider', maxWidth: 'calc(100vw - 32px)', flexWrap: 'wrap',
+            position: 'fixed', bottom: 20, left: 0, right: 0, mx: 'auto', width: 'fit-content', zIndex: 10,
+            px: 2.5, py: 1.5, borderRadius: 4, display: 'flex', alignItems: 'center', gap: 1.5,
+            border: 1, borderColor: '#D5DCE6', maxWidth: 'calc(100vw - 32px)', flexWrap: 'wrap',
+            '& .MuiButton-root': { whiteSpace: 'nowrap' },
+            '& .MuiButton-contained.Mui-disabled': { bgcolor: '#E5E7EB', color: '#9CA3AF' },
           }}
         >
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>
-            {selected.size} LANforge{selected.size === 1 ? '' : 's'} selected
-          </Typography>
-          <TextField
-            select
-            size="small"
-            label="Network"
-            value={dut ? dut.name : ''}
-            onChange={(e) => (e.target.value === '__manage' ? setDutOpen(true) : setDutName(e.target.value))}
-            sx={{ width: 260 }}
-            SelectProps={{ displayEmpty: true }}
-            InputLabelProps={{ shrink: true }}
-          >
-            <MenuItem value=""><em>Select a network</em></MenuItem>
-            {duts.map((d) => (
-              <MenuItem key={d.name} value={d.name}>
-                {d.name}&nbsp;
-                <Typography component="span" variant="caption" color="text.secondary">
-                  {d.ssid} · {d.bands.map(bandLabel).join(', ')}
-                </Typography>
-              </MenuItem>
-            ))}
-            <MenuItem value="__manage"><em>Add or edit networks…</em></MenuItem>
-          </TextField>
+          <Typography sx={{ fontWeight: 700, color: INK, mr: 1 }}>{selected.size} selected</Typography>
+          {moveRows.length > 0 && (
+            <>
+              <TextField
+                select size="small" label="Network" value={dut ? dut.name : ''}
+                onChange={(e) => (e.target.value === '__manage' ? setDutOpen(true) : setDutName(e.target.value))}
+                sx={{ width: 240 }} SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}
+              >
+                <MenuItem value=""><em>Select a network</em></MenuItem>
+                {duts.map((d) => (
+                  <MenuItem key={d.name} value={d.name}>
+                    {d.name}&nbsp;
+                    <Typography component="span" variant="caption" color="text.secondary">
+                      {d.ssid} · {d.bands.map(bandLabel).join(', ')}
+                    </Typography>
+                  </MenuItem>
+                ))}
+                <MenuItem value="__manage"><em>Add or edit networks…</em></MenuItem>
+              </TextField>
+              <Button variant="contained" disabled={!dut} onClick={() => setSwitchOpen(true)}>
+                Move {moveRows.length} to network
+              </Button>
+            </>
+          )}
+          {moveRows.length > 0 && (
+            <Button variant="outlined" onClick={() => setRealmOpen(true)}>
+              Join realm…
+            </Button>
+          )}
+          {installRows.length > 0 && (
+            <Button variant="contained" color="secondary" onClick={() => { setInstallError(null); setInstallOpen(true) }}>
+              Install lf-auxmgt on {installRows.length}
+            </Button>
+          )}
           <Button onClick={() => setSelected(new Set())}>Clear</Button>
-          <Button variant="contained" disabled={!dut} onClick={() => setSwitchOpen(true)}>Move to network</Button>
         </Paper>
       )}
 
-      <DutDialog
-        open={dutOpen}
-        duts={duts}
-        onClose={() => setDutOpen(false)}
-        onChanged={(name) => loadDuts(name === null ? '' : name)}
-      />
-      <SwitchDialog
-        open={switchOpen}
-        dut={dut}
-        resources={selectedRows}
-        onCancel={() => setSwitchOpen(false)}
-        onConfirm={confirmSwitch}
-        busy={switching}
-      />
-      {logResource && (
-        <JobLogDialog resource={logResource} job={jobFor(logResource, jobs)} onClose={() => setLogKey(null)} />
+      <DutDialog open={dutOpen} duts={duts} onClose={() => setDutOpen(false)}
+        onChanged={(name) => loadDuts(name === null ? '' : name)} />
+      <SettingsDialog open={settingsOpen} settings={settings} onClose={() => setSettingsOpen(false)}
+        onSaved={(s) => { setSettings(s); setSettingsOpen(false); runScan({ refresh: true }) }} />
+      <SwitchDialog open={switchOpen} dut={dut} resources={moveRows}
+        onCancel={() => setSwitchOpen(false)} onConfirm={confirmSwitch} busy={switching} />
+      <JoinRealmDialog open={realmOpen} resources={moveRows} managers={managers}
+        onCancel={() => setRealmOpen(false)} onConfirm={confirmRealm} busy={joining} />
+      <InstallDialog open={installOpen} resources={installRows} duts={duts} capability={settings?.install}
+        onCancel={() => setInstallOpen(false)} onConfirm={confirmInstall} busy={installing} error={installError} />
+      {log && (
+        <JobLogDialog title={log.title} steps={log.steps} showDetailsToggle={log.details} onClose={() => setLogKey(null)} />
       )}
     </Box>
   )
