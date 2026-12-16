@@ -1,0 +1,14 @@
+[Unit]
+Description=LANforge Aux-mgt agent (lf-auxmgt)
+Wants=network-online.target
+After=network-online.target lanforge.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/lf-auxmgt/lf_auxmgt_agent.py --config /etc/lf-auxmgt.conf
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

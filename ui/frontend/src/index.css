@@ -1,0 +1,51 @@
+/* Mirrors the LANforge Manager WebUI's global rules so text metrics and
+   scrollbars match across the two apps. */
+:root,
+body,
+#root,
+button,
+input,
+textarea,
+select {
+  font-family: 'Inter Variable', 'Inter', system-ui, sans-serif;
+}
+
+:root {
+  font-size: 14px;
+}
+
+:root,
+body {
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  margin: 0;
+  padding: 0;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+::-webkit-scrollbar {
+  height: 1rem;
+  width: 1rem;
+}
+
+::-webkit-scrollbar-track {
+  background: #f0f0f0;
+  border-radius: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c1c1c1;
+  border-radius: 10px;
+  border: 3px solid #f0f0f0;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a8a8a8;
+}

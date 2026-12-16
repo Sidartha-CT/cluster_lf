@@ -1,0 +1,15 @@
+[Unit]
+Description=lf-auxmgt UI (LANforge Aux-Mgt web page)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lanforge
+Group=lanforge
+WorkingDirectory=/home/lanforge/lf-auxmgt-ui/backend
+ExecStart=/usr/bin/python3 /home/lanforge/lf-auxmgt-ui/backend/server.py --host 0.0.0.0 --port 5190
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

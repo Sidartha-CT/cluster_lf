@@ -1,0 +1,804 @@
+#!/usr/bin/env python3
+"""
+lf-auxmgt agent: runs as a systemd service on every *resource* LANforge.
+
+At every boot (and service restart) it:
+  1. makes sure LANforge is running here: btserver (CLI port 4001) and the
+     JSON API on port 8080 (the LANforge GUI in -daemon mode), starting
+     whichever is missing;
+  2. applies this box's realm / resource ID from its config with lfconfig,
+     only when they differ from what is configured (so no restart loop);
+  3. makes sure there is a management station: if a station with Aux mgt is
+     already up with an IP it is kept, otherwise the default station
+     (Candela-Office for now) is created with Aux mgt + Aux mgt lite, using
+     lanforge-scripts' create_station.py on localhost.
+
+It also serves a small HTTP API (default port 8095) that the lf-auxmgt UI uses:
+  GET  /api/status   this LANforge: realm/resource, stations, radios, job
+  GET  /api/job      the current or last job and its log
+  POST /api/switch   move the management station to a DUT network
+  POST /api/reapply  run the boot sequence again
+
+The switch runs entirely on this box (not from the UI or the manager), because
+the box may reach the manager only through the management station it is
+replacing: create the new station, wait for its IP, move Aux mgt over to it,
+then delete the old one. If the new station fails, the old one is kept.
+"""
+import argparse
+import glob
+import json
+import logging
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
+
+VERSION = "0.3.2"
+SERVICE_NAME = "lf-auxmgt"
+
+LF_HOME = "/home/lanforge"
+# The agent always runs on the LANforge it manages; the override is for development only.
+LF_API = "http://{}:8080".format(os.environ.get("LF_AUXMGT_DEV_LANFORGE", "127.0.0.1"))
+LF_CLI_PORT = 4001
+
+# set_port bits, as the LANforge server defines them (server/Port.h, server/gui_msgs.h).
+AUX_MGT_FLAG = 1 << 47        # current_flags IF_AUX_MGT
+AUX_MGT_LITE_FLAG = 1 << 59   # current_flags IF_AUX_MGT_LITE
+IF_DOWN_FLAG = 0x1            # current_flags if_down
+INTEREST_AUX_MGT = 1 << 29    # covers BOTH aux flags: always send them together
+INTEREST_IFDOWN = 1 << 23
+
+# A resource's btserver keeps a TCP connection to its manager's GUI port.
+MANAGER_PORT = 4002
+
+# Station names: the default (boot) station and the DUT station alternate
+# between these two, so the old one can stay up until the new one works.
+STATION_START_IDS = (0, 100)
+
+DEFAULT_CONFIG = {
+    "realm": None,            # None = leave as configured on this box
+    "resource": None,
+    "api_port": 8095,
+    # After a switch, how long the resource may take to reconnect to its manager over the
+    # new station before it switches back (time to move the manager to the DUT network).
+    "confirm_timeout": 600,
+    # A switch waiting for its manager is saved here, so a reboot or restart resumes it.
+    "state_dir": "/var/lib/lf-auxmgt",
+    # This LANforge's lanforge-scripts, with cluster_lf's create_station.py and
+    # station_profile.py copied in by install.sh.
+    "scripts_dir": "/home/lanforge/lanforge-scripts",
+    "default_station": {
+        "radio": "auto",      # "auto": create_station.py tries this box's radios until one connects
+        "ssid": "Candela-Office",
+        "password": "",       # set by install.sh --password (kept out of the repo)
+        "security": "wpa2",
+    },
+}
+
+log = logging.getLogger(SERVICE_NAME)
+
+
+# --------------------------------------------------------------------------- helpers
+
+def load_config(path):
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    if path and os.path.exists(path):
+        with open(path) as f:
+            user = json.load(f)
+        for key, value in user.items():
+            if isinstance(value, dict) and isinstance(config.get(key), dict):
+                config[key].update(value)
+            else:
+                config[key] = value
+    return config
+
+
+def tcp_open(port, host="127.0.0.1", timeout=2.0):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def wait_until(check, timeout, interval=3.0, what=""):
+    deadline = time.time() + timeout
+    while True:
+        try:
+            if check():
+                return True
+        except Exception as e:
+            log.debug("wait_until(%s): %s", what, e)
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def run(cmd, timeout=120, **kwargs):
+    """Run a shell command; return (exit status, combined output)."""
+    proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          timeout=timeout, text=True, **kwargs)
+    return proc.returncode, proc.stdout
+
+
+def api_get(path, timeout=5):
+    try:
+        r = requests.get(LF_API + path, timeout=timeout)
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def api_cli(command, data, timeout=10):
+    r = requests.post("{}/cli-json/{}".format(LF_API, command), json=data, timeout=timeout)
+    r.raise_for_status()
+
+
+def entries(response, list_key, single_key):
+    """LANforge lists come back as [{eid: info}, ...], or unlisted when there is only one."""
+    response = response or {}
+    if single_key in response and isinstance(response[single_key], dict):
+        info = response[single_key]
+        return {info.get("eid") or info.get("entity id") or info.get("alias"): info}
+    out = {}
+    for entry in response.get(list_key, []) or []:
+        out.update(entry)
+    return out
+
+
+def read_config_values():
+    values = {}
+    try:
+        with open(os.path.join(LF_HOME, "config.values")) as f:
+            for line in f:
+                key, _, val = line.strip().partition(" ")
+                if key:
+                    values[key] = val.strip()
+    except OSError:
+        pass
+    return values
+
+
+# --------------------------------------------------------------------------- the agent
+
+def manager_links():
+    """This box's btserver connections to a manager: [{"manager": ip, "local": ip}].
+    Read from the kernel (ss), so it works whatever interface the link uses."""
+    try:
+        out = subprocess.run(["ss", "-Htnp", "state", "established", "( dport = :{} )".format(MANAGER_PORT)],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    links = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or "btserver" not in line:
+            continue
+        local, peer = parts[2].rsplit(":", 1)[0], parts[3].rsplit(":", 1)[0]
+        if peer.startswith("127.") or peer == local:
+            continue
+        links.append({"manager": peer, "local": local})
+    return links
+
+
+class Agent:
+    def __init__(self, config):
+        self.config = config
+        self.lock = threading.Lock()          # one job (boot or switch) at a time
+        self.boot = {"state": "starting", "phase": "", "message": "", "updated": time.time()}
+        self.job = None
+        self.resource = None                  # this box's resource ID once LANforge is up
+
+    # ----------------------------------------------------------- state / logging
+
+    def set_boot(self, state, phase="", message=""):
+        self.boot = {"state": state, "phase": phase, "message": message, "updated": time.time()}
+        log.info("boot %s %s %s", state, phase, message)
+
+    def step(self, msg, level=logging.INFO):
+        log.log(level, msg)
+        if self.job is not None:
+            self.job["steps"].append({"time": time.time(), "msg": msg,
+                                      "level": logging.getLevelName(level).lower()})
+
+    # ----------------------------------------------------------- LANforge processes
+
+    def btserver_up(self):
+        return tcp_open(LF_CLI_PORT)
+
+    def api_up(self):
+        return bool(entries(api_get("/resource/list?fields=eid"), "resources", "resource"))
+
+    def start_lanforge(self):
+        serverctl = os.path.join(LF_HOME, "serverctl.bash")
+        if os.access(serverctl, os.X_OK):
+            cmd = "cd {} && nohup setsid ./serverctl.bash start > /tmp/lf-auxmgt-serverctl.log 2>&1 < /dev/null &".format(LF_HOME)
+        else:
+            cmd = "systemctl start lanforge"
+        self.step("Starting LANforge server: " + cmd)
+        run(cmd, timeout=60)
+
+    def gui_dir(self):
+        dirs = [d for d in glob.glob(os.path.join(LF_HOME, "LANforgeGUI_*"))
+                if os.path.exists(os.path.join(d, "lfclient.bash"))]
+
+        def version_key(d):
+            return [int(x) if x.isdigit() else 0 for x in re.split(r"[._]", os.path.basename(d))[1:]]
+        return sorted(dirs, key=version_key)[-1] if dirs else None
+
+    def start_gui(self):
+        gui = self.gui_dir()
+        if not gui:
+            self.step("No LANforgeGUI_* directory found in {}; cannot start the JSON API".format(LF_HOME),
+                      logging.ERROR)
+            return
+        cmd = ("runuser -u lanforge -- bash -c 'cd {} && nohup ./lfclient.bash -daemon -s localhost "
+               "> /home/lanforge/lf-auxmgt-gui.log 2>&1 < /dev/null &'").format(gui)
+        self.step("Starting the LANforge GUI in daemon mode for the JSON API: {}".format(gui))
+        run(cmd, timeout=30)
+
+    def ensure_lanforge(self):
+        self.set_boot("running", "lanforge", "waiting for btserver")
+        if not wait_until(self.btserver_up, 90, what="btserver"):
+            self.start_lanforge()
+            if not wait_until(self.btserver_up, 180, what="btserver"):
+                raise RuntimeError("btserver did not start (port {} closed)".format(LF_CLI_PORT))
+        self.set_boot("running", "lanforge", "waiting for the JSON API on 8080")
+        if not wait_until(self.api_up, 60, what="api"):
+            self.start_gui()
+            if not wait_until(self.api_up, 300, interval=5, what="api"):
+                raise RuntimeError("The LANforge JSON API on port 8080 did not come up")
+        self.resource = self.local_resource()
+
+    def local_resource(self):
+        """This box's resource ID, as its own JSON API reports it."""
+        cv = read_config_values()
+        res = entries(api_get("/resource/list?fields=eid,phantom,ctrl-ip"), "resources", "resource")
+        live = [eid for eid, info in res.items() if eid and not info.get("phantom")]
+        configured = "1.{}".format(cv.get("first_client")) if cv.get("first_client") else None
+        if configured in live:
+            return int(configured.split(".")[1])
+        if len(live) == 1:
+            return int(live[0].split(".")[1])
+        return int(cv["first_client"]) if cv.get("first_client") else None
+
+    # ----------------------------------------------------------- realm / resource
+
+    def ensure_cluster(self):
+        want_realm = self.config.get("realm")
+        want_resource = self.config.get("resource")
+        if want_realm is None and want_resource is None:
+            return
+        cv = read_config_values()
+        if cv.get("mode") != "resource":
+            self.step("This LANforge is in '{}' mode, not 'resource': not changing its realm/resource"
+                      .format(cv.get("mode")), logging.WARNING)
+            return
+        settings = {}
+        if want_realm is not None and str(cv.get("realm")) != str(want_realm):
+            settings["realm"] = want_realm
+        if want_resource is not None and str(cv.get("first_client")) != str(want_resource):
+            settings["resource"] = want_resource
+        if not settings:
+            self.step("Realm {} / resource {} already set".format(cv.get("realm"), cv.get("first_client")))
+            return
+
+        self.set_boot("running", "cluster", "lfconfig " + ", ".join("{} {}".format(k, v) for k, v in settings.items()))
+        script = "".join("{} {}\n".format(k, v) for k, v in settings.items()) + "config\n"
+        rc, out = run("cd {} && printf %s {} | ./lfconfig".format(LF_HOME, shlex.quote(script)), timeout=300)
+        new = read_config_values()
+        keys = {"realm": "realm", "resource": "first_client"}
+        wrong = {k: (v, new.get(keys[k])) for k, v in settings.items() if str(new.get(keys[k])) != str(v)}
+        if rc != 0 or wrong:
+            log.error("lfconfig output:\n%s", out[-3000:])
+            raise RuntimeError("lfconfig did not apply {} (exit {}, wanted/got {})".format(settings, rc, wrong))
+        self.step("lfconfig saved realm {} / resource {}; restarting LANforge".format(new.get("realm"), new.get("first_client")))
+
+        self.start_lanforge()
+        if not wait_until(self.btserver_up, 180, what="btserver"):
+            raise RuntimeError("btserver did not come back after lfconfig")
+        new_eid = "1.{}".format(new.get("first_client"))
+
+        def back():
+            res = entries(api_get("/resource/list?fields=eid,phantom"), "resources", "resource")
+            return new_eid in res and not res[new_eid].get("phantom")
+        if not wait_until(back, 300, interval=5, what="resource rejoin"):
+            if not self.api_up():
+                self.start_gui()
+            if not wait_until(back, 240, interval=5, what="resource rejoin"):
+                raise RuntimeError("LANforge did not come back as resource {}".format(new_eid))
+        self.resource = int(new.get("first_client"))
+        self.step("LANforge is back as resource {}".format(new_eid))
+
+    # ----------------------------------------------------------- ports
+
+    def stations(self):
+        res = self.resource
+        data = api_get("/port/1/{}/list?fields=alias,port+type,parent+dev,ip,ssid,down,phantom,"
+                       "port_cur_flags_h,channel,signal,ap".format(res))
+        out = []
+        for eid, info in entries(data, "interfaces", "interface").items():
+            if info.get("port type") != "WIFI-STA":
+                continue
+            try:
+                high = int(str(info.get("port_cur_flags_h") or "0"), 16)
+            except ValueError:
+                high = 0
+            out.append({
+                "eid": eid,
+                "name": eid.split(".")[-1] if eid else info.get("alias"),
+                "radio": info.get("parent dev"),
+                "ip": info.get("ip") if info.get("ip") not in ("0.0.0.0", "") else None,
+                "ssid": info.get("ssid") or None,
+                "bssid": info.get("ap") or None,
+                "channel": info.get("channel"),
+                "signal": info.get("signal"),
+                "down": info.get("down"),
+                "phantom": info.get("phantom"),
+                "aux_mgt": bool(high & (AUX_MGT_FLAG >> 32)),
+                "aux_mgt_lite": bool(high & (AUX_MGT_LITE_FLAG >> 32)),
+            })
+        return out
+
+    def radios(self):
+        prefix = "1.{}.".format(self.resource)
+        status = {k: v for k, v in (api_get("/radiostatus/all") or {}).items()
+                  if isinstance(v, dict) and k.startswith(prefix)}
+        ports = entries(api_get("/port/1/{}/list?fields=alias,port+type,parent+dev".format(self.resource)),
+                        "interfaces", "interface")
+        out = {}
+        for eid, info in status.items():
+            port = ports.get(eid, {})
+            out[eid] = {
+                "name": eid.split(".")[-1],
+                "capabilities": info.get("capabilities"),
+                "driver": info.get("driver"),
+                "frequency": info.get("frequency"),
+                "channel": info.get("channel"),
+                "max_sta": info.get("max_sta"),
+                "stations_up": info.get("stations_up"),
+                "stations_down": info.get("stations_down"),
+                "phantom": info.get("phantom"),
+                "parent dev": port.get("parent dev", ""),
+            }
+        return out
+
+    def mgmt_station(self, stations=None):
+        aux = [s for s in (stations if stations is not None else self.stations()) if s["aux_mgt"]]
+        aux.sort(key=lambda s: (s["ip"] is None, s["down"]))
+        return aux[0] if aux else None
+
+    def set_aux(self, name, on):
+        flags = (AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if on else 0
+        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                             "current_flags": flags, "interest": INTEREST_AUX_MGT})
+
+    def delete_station(self, name):
+        # An admin-up Aux mgt port cannot be deleted: clear Aux mgt and admin it down first.
+        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                             "current_flags": IF_DOWN_FLAG, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+        api_cli("rm_vlan", {"shelf": 1, "resource": self.resource, "port": name})
+        wait_until(lambda: all(s["name"] != name for s in self.stations()), 30, what="delete " + name)
+
+    def station(self, name):
+        return next((s for s in self.stations() if s["name"] == name), None)
+
+    def create_station(self, radio, ssid, password, security, start_id, aux, bssid=None):
+        script = os.path.join(self.config["scripts_dir"], "py-scripts", "create_station.py")
+        cmd = [sys.executable, script, "--mgr", "127.0.0.1",
+               "--radio", "1.{}.{}".format(self.resource, radio),
+               "--ssid", ssid, "--passwd", password or "[BLANK]", "--security", security or "open",
+               "--num_stations", "1", "--start_id", str(start_id)]
+        if bssid:
+            cmd += ["--bssid", bssid]
+        if aux:
+            cmd += ["--aux_mgt", "--aux_mgt_lite"]
+        shown = ["***" if i > 0 and cmd[i - 1] == "--passwd" else c for i, c in enumerate(cmd)]
+        self.step("create_station.py " + " ".join(shlex.quote(c) for c in shown[2:]))
+        try:
+            proc = subprocess.run(cmd, cwd=os.path.dirname(script), stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, timeout=900)
+        except subprocess.TimeoutExpired:
+            self.step("create_station.py timed out", logging.ERROR)
+            return False
+        lines = proc.stdout.splitlines()
+        # The radio choice (--radio auto) and the last lines, each once.
+        shown = [l for l in lines if "Radio auto" in l or "candidate" in l][-12:]
+        shown += [l for l in lines[-12:] if l not in shown]
+        for line in shown:
+            if line.strip():
+                self.step("  " + line.strip()[-200:], logging.DEBUG)
+        return proc.returncode == 0
+
+    # ----------------------------------------------------------- boot: management station
+
+    def ensure_mgmt_station(self):
+        self.set_boot("running", "station", "checking the management station")
+        mgmt = self.mgmt_station()
+        if mgmt:
+            def has_ip():
+                s = self.station(mgmt["name"])
+                return bool(s and s["ip"] and s["aux_mgt"])
+            if wait_until(has_ip, 90, interval=5, what="mgmt ip"):
+                s = self.station(mgmt["name"])
+                self.step("Keeping management station {} ({} on {}, IP {})".format(
+                    s["eid"], s["ssid"], s["radio"], s["ip"]))
+                return
+            self.step("Management station {} has no IP; replacing it with the default station".format(mgmt["eid"]),
+                      logging.WARNING)
+            # Only one admin-up Aux mgt port is allowed per resource.
+            for s in self.stations():
+                if s["aux_mgt"] and s["name"] != "sta0000":
+                    self.delete_station(s["name"])
+
+        d = self.config["default_station"]
+        if str(d.get("security") or "open").lower() != "open" and not d.get("password"):
+            raise RuntimeError("No password for the default network {}: set default_station.password in "
+                               "/etc/lf-auxmgt.conf (or re-run install.sh --password ...)".format(d.get("ssid")))
+        radio = str(d.get("radio") or "auto").strip()
+        self.set_boot("running", "station", "creating {} on {}".format(d["ssid"], radio))
+        if not self.create_station(radio, d["ssid"], d.get("password"), d.get("security"),
+                                   STATION_START_IDS[0], aux=True, bssid=d.get("bssid")):
+            raise RuntimeError("create_station.py failed for the default station")
+        s = self.station("sta0000")
+        if not (s and s["ip"] and s["aux_mgt"]):
+            raise RuntimeError("Default station sta0000 is not up with Aux mgt and an IP: {}".format(s))
+        self.step("Default management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+
+    def boot_once(self, _request=None):
+        """One pass of the boot steps, inside the current job. Returns True on success."""
+        try:
+            self.ensure_lanforge()
+            self.ensure_cluster()
+            self.resume_pending_switch()
+            self.ensure_mgmt_station()
+            self.job.update(state="done", finished=time.time())
+            self.set_boot("ready", "done", "")
+            return True
+        except Exception as e:
+            self.step("Boot step failed: {}".format(e), logging.ERROR)
+            self.job.update(state="failed", finished=time.time())
+            self.set_boot("failed", self.boot.get("phase", ""), str(e))
+            return False
+
+    def boot_sequence(self):
+        """Run the boot steps at service start, retrying every minute until they succeed."""
+        while True:
+            with self.lock:
+                self.job = self.new_job("boot", {})
+                if self.boot_once():
+                    return
+            time.sleep(60)
+
+    def new_job(self, kind, request):
+        return {"id": uuid.uuid4().hex[:8], "kind": kind, "state": "running", "started": time.time(),
+                "finished": None, "steps": [],
+                "request": {k: v for k, v in request.items() if k != "password"}}
+
+    # ----------------------------------------------------------- switch to a DUT
+
+    # ----------------------------------------------------------- pending switch (survives restarts)
+
+    def pending_path(self):
+        return os.path.join(self.config.get("state_dir") or "/var/lib/lf-auxmgt", "pending_switch.json")
+
+    def save_pending(self, pending):
+        path = self.pending_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(pending, f)
+        os.replace(path + ".tmp", path)
+
+    def load_pending(self):
+        try:
+            with open(self.pending_path()) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def clear_pending(self):
+        try:
+            os.remove(self.pending_path())
+        except OSError:
+            pass
+
+    def confirm_or_roll_back(self, old, new_name, deadline, ssid):
+        """Wait until `deadline` for a manager link that does not use the parked old station.
+        Linked: delete the old station. Not linked: roll back. Clears the pending file."""
+        old_ip = old["ip"] if old else None
+
+        def linked():
+            return [l for l in manager_links() if l["local"] != old_ip]
+        self.job["phase"] = "confirming"
+        self.job["confirm_deadline"] = deadline
+        wait = max(deadline - time.time(), 0)
+        if not wait_until(lambda: bool(linked()), wait, interval=5, what="manager link"):
+            self.step("No manager link over {} in time: switching back".format(ssid), logging.ERROR)
+            self._roll_back(old, new_name)
+            self.clear_pending()
+            raise RuntimeError("The manager was not reachable over {}; rolled back".format(ssid))
+        link = linked()[0]
+        self.step("Manager {} reached (local IP {})".format(link["manager"], link["local"]))
+        if old and self.station(old["name"]):
+            self.delete_station(old["name"])
+            self.step("Deleted the old management station {}".format(old["eid"]))
+        self.clear_pending()
+
+    def resume_pending_switch(self):
+        """At boot: finish a switch that was waiting for its manager when the box restarted."""
+        pending = self.load_pending()
+        if not pending:
+            return
+        old, new_name, ssid = pending.get("old"), pending["new"], pending.get("ssid", "")
+        self.set_boot("running", "resume", "finishing an interrupted switch")
+        self.step("Resuming an interrupted switch to {} ({} -> {})".format(
+            ssid, old["eid"] if old else "-", new_name))
+        new = self.station(new_name)
+        if not new:
+            self.step("New station {} is gone; bringing the old one back".format(new_name), logging.WARNING)
+            self._roll_back(old, new_name)
+            self.clear_pending()
+            return
+        if not new.get("aux_mgt"):
+            self.set_aux(new_name, True)
+        # Give the link at least 2 minutes after a reboot, however much of the window was left.
+        deadline = max(pending.get("deadline", 0), time.time() + 120)
+        try:
+            self.confirm_or_roll_back(old, new_name, deadline, ssid)
+            self.step("Interrupted switch finished: management is on {}".format(new["eid"]))
+        except RuntimeError as e:
+            self.step(str(e), logging.WARNING)
+
+    def set_station(self, name, up, aux):
+        """Admin up/down and Aux mgt on/off in one set_port."""
+        flags = (0 if up else IF_DOWN_FLAG) | ((AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if aux else 0)
+        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                             "current_flags": flags, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
+
+    def switch(self, req):
+        """Move the management station to another network, confirm-or-roll-back:
+
+        1. create the new station without Aux mgt and wait for its IP;
+        2. old station: Aux mgt off and admin down (kept, not deleted); new: Aux mgt on.
+           Only one admin-up Aux mgt port is allowed, and turning Aux mgt off closes the
+           manager link if it ran over the old station, so there is always a short gap;
+        3. wait up to confirm_timeout for a link to the manager that does not use the old
+           station (time to move the manager onto the new network too);
+        4. linked: delete the old station. Not linked: delete the new one and bring the old
+           one back with Aux mgt, so the box rejoins on the old network by itself.
+        Everything runs on this box against its own LANforge, so losing the network on the
+        way does not stop it.
+        """
+        ssid = req["ssid"]
+        radio = req["radio"]
+        timeout = int(req.get("confirm_timeout") or self.config.get("confirm_timeout") or 600)
+        try:
+            self.step("Switch to network '{}' (SSID {}) on {}".format(req.get("dut_name", ""), ssid, radio))
+            radios = self.radios()
+            if "1.{}.{}".format(self.resource, radio) not in radios:
+                raise RuntimeError("Radio {} not found on resource {}".format(radio, self.resource))
+
+            old = self.mgmt_station()
+            if old:
+                self.step("Current management station: {} ({} on {}, IP {})".format(
+                    old["eid"], old["ssid"], old["radio"], old["ip"]))
+            new_start = STATION_START_IDS[1] if not old or old["name"] != "sta{:04d}".format(STATION_START_IDS[1]) \
+                else STATION_START_IDS[0]
+            new_name = "sta{:04d}".format(new_start)
+
+            # 1. new station, no Aux mgt yet (create_station.py removes a stale one of that name)
+            self.job["phase"] = "creating"
+            ok = self.create_station(radio, ssid, req.get("password"), req.get("security"), new_start,
+                                     aux=False, bssid=req.get("bssid"))
+            new = self.station(new_name)
+            if not ok or not (new and new["ip"]):
+                self.step("New station {} did not get an IP; keeping the old management station".format(new_name),
+                          logging.ERROR)
+                if new:
+                    self.delete_station(new_name)
+                self._recover_old(old)
+                raise RuntimeError("New station on {} did not connect to {}".format(radio, ssid))
+            self.step("New station {} is up: IP {}".format(new["eid"], new["ip"]))
+
+            # 2. hand Aux mgt over; the old station is parked (admin down), not deleted.
+            # Saved first: if the box restarts from here on, boot resumes this switch.
+            self.job["phase"] = "moving"
+            deadline = time.time() + timeout
+            self.save_pending({"old": old, "new": new_name, "ssid": ssid, "deadline": deadline})
+            if old:
+                self.set_station(old["name"], up=False, aux=False)
+                self.step("Old station {} parked: Aux mgt off, admin down".format(old["eid"]))
+            self.set_aux(new_name, True)
+            if not wait_until(lambda: (self.station(new_name) or {}).get("aux_mgt"), 20, what="aux on new"):
+                self.step("Could not enable Aux mgt on {}".format(new_name), logging.ERROR)
+                self._roll_back(old, new_name)
+                self.clear_pending()
+                raise RuntimeError("Aux mgt could not be enabled on the new station")
+            self.step("Aux mgt + Aux mgt lite enabled on {}".format(new["eid"]))
+
+            # 3. confirm: a manager link that does not go through the parked station
+            self.step("Waiting up to {} min for the manager over the new network".format(round(timeout / 60, 1)))
+            self.confirm_or_roll_back(old, new_name, deadline, ssid)
+
+            self.job.update(state="done", phase="done", finished=time.time())
+            self.step("Done: management is now on {} ({})".format(new["eid"], ssid))
+        except Exception as e:
+            self.step("Switch failed: {}".format(e), logging.ERROR)
+            self.job.update(state="failed", phase="failed", finished=time.time())
+
+    def _roll_back(self, old, new_name):
+        """Undo a hand-over: drop the new station, bring the old one back with Aux mgt."""
+        self.job["phase"] = "rolling back"
+        if self.station(new_name):
+            self.delete_station(new_name)       # clears Aux mgt and admins it down first
+            self.step("Deleted the new station {}".format(new_name))
+        if not old:
+            return
+        self.set_station(old["name"], up=True, aux=True)
+        self.step("Old station {} back up with Aux mgt".format(old["eid"]))
+        if wait_until(lambda: (self.station(old["name"]) or {}).get("ip"), 120, interval=5, what="old ip"):
+            self.step("Old station {} has IP {} again".format(old["eid"], self.station(old["name"])["ip"]))
+        else:
+            self.step("Old station {} has no IP yet; the boot check will keep retrying".format(old["eid"]),
+                      logging.WARNING)
+        if wait_until(lambda: bool(manager_links()), 120, interval=5, what="manager link"):
+            self.step("Manager {} reached again".format(manager_links()[0]["manager"]))
+
+    def _recover_old(self, old):
+        """If the old station lost its connection (e.g. the radio changed channel), bounce it."""
+        if not old:
+            return
+        s = self.station(old["name"])
+        if s and s["ip"]:
+            return
+        self.step("Old station {} lost its IP; bringing it back up".format(old["eid"]), logging.WARNING)
+        api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
+                             "current_flags": 0, "interest": INTEREST_IFDOWN})
+        wait_until(lambda: (self.station(old["name"]) or {}).get("ip"), 90, interval=5, what="old ip")
+
+    def start_job(self, kind, target, request):
+        if not self.lock.acquire(blocking=False):
+            return None
+        self.job = self.new_job(kind, request)
+
+        def runner():
+            try:
+                target(request)
+            finally:
+                self.lock.release()
+        threading.Thread(target=runner, daemon=True).start()
+        return self.job
+
+    # ----------------------------------------------------------- status
+
+    def status(self):
+        cv = read_config_values()
+        out = {
+            "service": SERVICE_NAME,
+            "version": VERSION,
+            "hostname": socket.gethostname(),
+            "boot": self.boot,
+            "lanforge": {"btserver": self.btserver_up(), "api": False},
+            "lfconfig": {"realm": cv.get("realm"), "resource": cv.get("first_client"), "mode": cv.get("mode"),
+                         "bind_mgt": cv.get("bind_mgt")},
+            "vrf_isolate": os.path.exists(os.path.join(LF_HOME, "LF_VRF_ISOLATE")),
+            "config": {"realm": self.config.get("realm"), "resource": self.config.get("resource"),
+                       "default_station": {k: v for k, v in self.config["default_station"].items()
+                                           if k != "password"}},
+            "resource": self.resource,
+            "stations": [],
+            "mgmt_station": None,
+            "radios": {},
+            "job": self.job_summary(),
+            "manager_links": manager_links(),
+        }
+        if self.resource is not None and self.api_up():
+            out["lanforge"]["api"] = True
+            stations = self.stations()
+            out["stations"] = stations
+            out["mgmt_station"] = self.mgmt_station(stations)
+            out["radios"] = self.radios()
+        return out
+
+    def job_summary(self):
+        return json.loads(json.dumps(self.job)) if self.job else None
+
+
+# --------------------------------------------------------------------------- HTTP API
+
+def make_handler(agent):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "{}/{}".format(SERVICE_NAME, VERSION)
+
+        def log_message(self, fmt, *args):
+            log.debug("http %s - %s", self.address_string(), fmt % args)
+
+        def send_json(self, code, body):
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path.startswith("/api/status"):
+                self.send_json(200, agent.status())
+            elif self.path.startswith("/api/job"):
+                self.send_json(200, agent.job_summary() or {})
+            else:
+                self.send_json(404, {"error": "not found"})
+
+        def read_body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length) or b"{}")
+
+        def do_POST(self):
+            try:
+                body = self.read_body()
+            except ValueError:
+                return self.send_json(400, {"error": "invalid JSON"})
+
+            if self.path.startswith("/api/switch"):
+                missing = [k for k in ("ssid", "radio") if not body.get(k)]
+                if missing:
+                    return self.send_json(400, {"error": "missing: " + ", ".join(missing)})
+                if agent.boot["state"] != "ready":
+                    return self.send_json(409, {"error": "agent not ready: " + agent.boot["state"]})
+                job = agent.start_job("switch", agent.switch, body)
+            elif self.path.startswith("/api/reapply"):
+                job = agent.start_job("boot", agent.boot_once, {})
+            else:
+                return self.send_json(404, {"error": "not found"})
+            if job is None:
+                return self.send_json(409, {"error": "another job is running", "job": agent.job_summary()})
+            self.send_json(202, {"job": job})
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="lf-auxmgt agent for resource LANforge systems")
+    parser.add_argument("--config", default="/etc/lf-auxmgt.conf")
+    parser.add_argument("--no-boot", action="store_true", help="serve the API only, skip the boot sequence")
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    config = load_config(args.config)
+    agent = Agent(config)
+
+    if not args.no_boot:
+        threading.Thread(target=agent.boot_sequence, daemon=True).start()
+    else:
+        agent.set_boot("ready", "skipped", "--no-boot")
+        try:
+            agent.resource = agent.local_resource()
+        except Exception:
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", int(config["api_port"])), make_handler(agent))
+    log.info("%s %s listening on port %s", SERVICE_NAME, VERSION, config["api_port"])
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

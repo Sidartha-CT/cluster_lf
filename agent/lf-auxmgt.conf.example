@@ -1,0 +1,12 @@
+{
+  "realm": 62,
+  "resource": 7,
+  "api_port": 8095,
+  "scripts_dir": "/home/lanforge/lanforge-scripts",
+  "default_station": {
+    "radio": "auto",
+    "ssid": "Candela-Office",
+    "password": "<Wi-Fi password>",
+    "security": "wpa2"
+  }
+}
