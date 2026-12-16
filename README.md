@@ -80,7 +80,7 @@ Anything missing is logged as `[MISSING]`.
 4. Enables and starts the `lf-auxmgt` service, and checks that it stays running. From then on it runs on every boot.
 
 The agent's first pass takes one to three minutes; a realm/resource change restarts LANforge. Follow it with
-`journalctl -u lf-auxmgt -f`, or `./setup.sh status`. The box then shows as **Ready** in the UI, and eth0 can be unplugged.
+`journalctl -u lf-auxmgt -f`, or `./setup.sh status`. The box then shows as **Ready** in the UI. To unplug eth0, install with `--manager <manager IP>` first.
 
 ### Options
 
@@ -91,6 +91,7 @@ The agent's first pass takes one to three minutes; a realm/resource change resta
 | `--password P` | Candela-Office's password; saved in `/etc/lf-auxmgt.conf` (root only) |
 | `--ssid S` / `--security wpa2\|wpa3\|wpa\|open` | `Candela-Office` / `wpa2` |
 | `--radio NAME` | `auto`: try the box's usable radios, best first, until one connects |
+| `--manager IP` | keep the box's lfconfig `connect_mgr`. Sets `connect_mgr` so this LANforge dials the manager itself; needed for running without eth0 (see below). `none` clears it |
 | `--lanforge-scripts DIR` | `/home/lanforge/lanforge-scripts` |
 | `--port N` | `8095`; the UI expects 8095 |
 | `--force` | start from the defaults instead of the existing `/etc/lf-auxmgt.conf` |
@@ -238,6 +239,22 @@ The UI sends one request to the agent (`POST :8095/api/switch`). The agent does 
 
 The pending switch is saved in `/var/lib/lf-auxmgt`, so a reboot during step 3 still finishes or rolls back.
 
+### Running without eth0
+
+The manager normally finds a resource by broadcast discovery. Access points often don't pass the manager's
+broadcasts to a Wi-Fi station, so after a reboot without eth0 the box would never be found. Two things fix that:
+
+1. **`connect_mgr`** (lfconfig, the same as *Manager IP* in Configure LANforge): btserver connects to the manager
+   itself, about once a second until it is linked. Set it with `--manager <manager IP>`. If the box already has
+   `connect_mgr` set, the agent uses that.
+2. **A route to the manager through the Aux mgt station.** LANforge puts each station in its own VRF, so with eth0
+   unplugged the main routing table still sends the manager's IP to the dead eth0. Once the station has an IP the
+   agent adds `<manager>/32 dev staNNNN` (via the station's gateway if the manager is on another subnet). It does nothing while eth0 has a link,
+   and the 60 s watchdog puts the route back if it goes missing.
+
+Tested on 204.24 (resource 1.7 of 206.99, eth0 unplugged): about 2¼ minutes after power-on it was linked again
+over the station. In the manager the resource's IP stays the old eth0 address.
+
 ### Joining another realm (from the UI)
 
 The UI sends `POST :8095/api/realm` with the new realm and resource ID. The agent:
@@ -262,5 +279,7 @@ npm run build      # rebuild dist/, then commit it
 ## Notes
 
 - The agent API on port 8095 has no login. Anyone who can reach it can start a switch or a realm change, so only use it on a lab network.
-- Tested on 204.24 with eth0 plugged in: after a reboot the Aux mgt station came back on its own, the same on the resource and in the manager's copy.
-  Running without eth0, where the manager link goes over the Aux mgt station, has not been tested yet.
+- Tested on 204.24, with eth0 plugged in and with it unplugged: after a reboot the Aux mgt station came back on its own,
+  the same on the resource and in the manager's copy, and the box joined the manager again.
+- Without eth0 the manager still lists the resource under its old eth0 IP, so the UI card can show it as unreachable
+  while it is joined.

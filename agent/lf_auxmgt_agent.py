@@ -26,6 +26,7 @@ then delete the old one. If the new station fails, the old one is kept.
 """
 import argparse
 import glob
+import ipaddress
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -78,6 +79,10 @@ DEFAULT_CONFIG = {
     # After realm/resource/mode change at boot (e.g. right after install), how long to wait
     # for a manager of the new realm before putting the old values back.
     "realm_confirm_timeout": 300,
+    # The manager's IP. Set as lfconfig's connect_mgr, so this box connects to the manager
+    # itself instead of waiting to be found by broadcast (which many APs do not pass on to
+    # Wi-Fi clients), and routed out of the management station when eth0 is unplugged.
+    "manager": None,
     "api_port": 8095,
     # After a switch, how long the resource may take to reconnect to its manager over the
     # new station before it switches back (time to move the manager to the DUT network).
@@ -309,7 +314,8 @@ class Agent:
         want_realm = self.config.get("realm")
         want_resource = self.config.get("resource")
         want_mode = self.config.get("mode")
-        if want_realm is None and want_resource is None and not want_mode:
+        want_mgr = self.config.get("manager")
+        if want_realm is None and want_resource is None and not want_mode and not want_mgr:
             return
         cv = read_config_values()
         cur_mode = cv.get("mode")
@@ -330,11 +336,14 @@ class Agent:
             settings["realm"] = want_realm
         if want_resource is not None and str(cv.get("first_client")) != str(want_resource):
             settings["resource"] = want_resource
+        if want_mgr and str(cv.get("connect_mgr") or "").split(":")[0] != str(want_mgr):
+            settings["connect_mgr"] = want_mgr
         if not settings:
             self.step("Realm {} / resource {} / mode {} already set".format(
                 cv.get("realm"), cv.get("first_client"), cur_mode))
             return
-        if record_pending and not self.read_state("pending_realm.json"):
+        if record_pending and not self.read_state("pending_realm.json") and \
+                any(k in settings for k in ("realm", "resource", "mode")):
             old = {"realm": int(cv["realm"]), "resource": int(cv["first_client"]), "mode": cur_mode}
             new = {"realm": int(want_realm if want_realm is not None else cv["realm"]),
                    "resource": int(want_resource if want_resource is not None else cv["first_client"]),
@@ -346,13 +355,15 @@ class Agent:
         script = "".join("{} {}\n".format(k, v) for k, v in settings.items()) + "config\n"
         rc, out = run("cd {} && printf %s {} | ./lfconfig".format(LF_HOME, shlex.quote(script)), timeout=300)
         new = read_config_values()
-        keys = {"realm": "realm", "resource": "first_client", "mode": "mode"}
-        wrong = {k: (v, new.get(keys[k])) for k, v in settings.items() if str(new.get(keys[k])) != str(v)}
+        keys = {"realm": "realm", "resource": "first_client", "mode": "mode", "connect_mgr": "connect_mgr"}
+        wrong = {k: (v, new.get(keys[k])) for k, v in settings.items()
+                 if str(new.get(keys[k]) or "").split(":")[0] != str(v)}
         if rc != 0 or wrong:
             log.error("lfconfig output:\n%s", out[-3000:])
             raise RuntimeError("lfconfig did not apply {} (exit {}, wanted/got {})".format(settings, rc, wrong))
-        self.step("lfconfig saved realm {} / resource {} / mode {}; restarting LANforge".format(
-            new.get("realm"), new.get("first_client"), new.get("mode")))
+        self.step("lfconfig saved realm {} / resource {} / mode {}{}; restarting LANforge".format(
+            new.get("realm"), new.get("first_client"), new.get("mode"),
+            " / connect_mgr " + new["connect_mgr"] if new.get("connect_mgr") else ""))
 
         self.start_lanforge()
         if not wait_until(self.btserver_up, 180, what="btserver"):
@@ -375,7 +386,7 @@ class Agent:
     def stations(self):
         res = self.resource
         data = api_get("/port/1/{}/list?fields=alias,port+type,parent+dev,ip,ssid,down,phantom,"
-                       "port_cur_flags_h,channel,signal,ap,mac".format(res))
+                       "port_cur_flags_h,channel,signal,ap,mac,mask".format(res))
         out = []
         for eid, info in entries(data, "interfaces", "interface").items():
             if info.get("port type") != "WIFI-STA":
@@ -396,6 +407,7 @@ class Agent:
                 "down": info.get("down"),
                 "phantom": info.get("phantom"),
                 "mac": info.get("mac"),
+                "mask": info.get("mask") if info.get("mask") not in ("0.0.0.0", "") else None,
                 "aux_mgt": bool(high & (AUX_MGT_FLAG >> 32)),
                 "aux_mgt_lite": bool(high & (AUX_MGT_LITE_FLAG >> 32)),
             })
@@ -462,7 +474,68 @@ class Agent:
             if (self.read_state("manager.json") or {}).get("ip") != ip:
                 self.write_state("manager.json", {"ip": ip})
             return ip
-        return (self.read_state("manager.json") or {}).get("ip")
+        return (self.read_state("manager.json") or {}).get("ip") or self.configured_manager()
+
+    def configured_manager(self):
+        """The manager's IP from the agent's config, else lfconfig's connect_mgr."""
+        mgr = self.config.get("manager") or str(read_config_values().get("connect_mgr") or "").split(":")[0]
+        return mgr if mgr and mgr.upper() != "NONE" else None
+
+    def ensure_manager_route(self, station):
+        """With connect_mgr, btserver connects to the manager through the box's main routing
+        table, but LANforge puts the station in its own VRF table: with eth0 unplugged the
+        main table only has eth0's dead routes, so the connection never leaves the box.
+        A host route to the manager out of the management station fixes that. Nothing is
+        changed while the manager is reachable over a port that has a link (eth0)."""
+        mgr = self.configured_manager() or (self.read_state("manager.json") or {}).get("ip")
+        dev = station and station.get("name")
+        if not mgr or not dev or not station.get("ip"):
+            return
+
+        def sh(*args):
+            p = subprocess.run(["ip"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return p.returncode, p.stdout.strip()
+
+        def carrier(d):
+            try:
+                with open("/sys/class/net/{}/carrier".format(d)) as f:
+                    return f.read().strip() == "1"
+            except OSError:
+                return False
+        rc, out = sh("-j", "route", "get", mgr)
+        try:
+            cur = json.loads(out)[0] if rc == 0 else {}
+        except (ValueError, IndexError):
+            cur = {}
+        if cur.get("dev") and cur["dev"] != dev and carrier(cur["dev"]):
+            return                                  # reachable over a live port: leave it
+        try:
+            vrf = os.path.basename(os.readlink("/sys/class/net/{}/master".format(dev)))
+        except OSError:
+            vrf = None
+        gw = None
+        rc, out = sh("-j", "route", "show", "vrf", vrf, "default") if vrf else sh("-j", "route", "show", "default", "dev", dev)
+        try:
+            gw = next((r.get("gateway") for r in json.loads(out) if r.get("gateway")), None) if rc == 0 and out else None
+        except ValueError:
+            gw = None
+        net = ipaddress.ip_interface("{}/{}".format(station["ip"], station.get("mask") or "32")).network \
+            if station.get("mask") else None
+        on_link = net is not None and ipaddress.ip_address(mgr) in net
+        if cur.get("dev") == dev and (on_link or cur.get("gateway") == gw):
+            return                                  # already routed out of the station
+        if not gw and not on_link:
+            self.step("No gateway on {} to reach the manager {}".format(dev, mgr), logging.WARNING)
+            return
+        # On the station's subnet: straight out of the station. Elsewhere: via the station's
+        # gateway, "onlink" because that gateway is only in the station's VRF table.
+        args = ["route", "replace", "{}/32".format(mgr)] + \
+               (["dev", dev] if on_link else ["via", gw, "dev", dev, "onlink"]) + ["proto", "186"]
+        rc, out = sh(*args)
+        if rc == 0:
+            self.step("Manager {} routed out of {}{} (connect_mgr)".format(mgr, dev, "" if on_link else " via " + gw))
+        else:
+            self.step("Could not route the manager {} out of {}: {}".format(mgr, dev, out), logging.WARNING)
 
     def manager_cli(self, command, data, wait=0):
         """One CLI command to the manager's JSON API. Retries for `wait` seconds while the
@@ -732,6 +805,7 @@ class Agent:
                 s = self.station(mgmt["name"])
                 self.step("Keeping management station {} ({} on {}, IP {})".format(
                     s["eid"], s["ssid"], s["radio"], s["ip"]))
+                self.ensure_manager_route(s)
                 self.after_station(s["name"])
                 return
             self.step("Management station {} has no IP; looking for another one".format(mgmt["eid"]),
@@ -785,6 +859,7 @@ class Agent:
 
     def after_station(self, name):
         """The management station works: bring the manager's copy up to date and drop leftovers."""
+        self.ensure_manager_route(self.station(name))
         if manager_links():
             self.resync_manager()
             self.check_manager_copy(name)
@@ -836,6 +911,7 @@ class Agent:
             return no_ip
         mgmt = self.mgmt_station()
         if mgmt and mgmt["ip"]:
+            self.ensure_manager_route(mgmt)
             self.check_manager_copy(mgmt["name"])
             return 0
         no_ip = no_ip + 1 if mgmt else 5

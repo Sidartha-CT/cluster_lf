@@ -19,6 +19,9 @@
 #                              --realm. Refused if anything is joined to it; if no manager of that
 #                              realm answers within 5 minutes, it goes back to 'both' by itself.
 #   --password P               Wi-Fi password of the management network (default: Candela-Office's)
+#   --manager IP               the manager's IP: set as lfconfig connect_mgr, so this LANforge connects
+#                              to its manager itself (needed when it has no eth0 and the AP does not
+#                              pass broadcasts on to Wi-Fi). 'none' clears it.
 #   --ssid S                   management network (default: Candela-Office)
 #   --security wpa2|wpa3|wpa|open   (default: wpa2)
 #   --radio NAME               radio for the management station (default: auto)
@@ -100,7 +103,7 @@ check_common() {
 }
 
 # ------------------------------------------------------------------ agent
-REALM=""; RESOURCE=""; RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0; MAKE_RESOURCE=0
+REALM=""; RESOURCE=""; RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0; MAKE_RESOURCE=0; MANAGER=""
 LFS=$LF_HOME/lanforge-scripts
 CLONE_LFS=0
 NEW_CONF=""
@@ -108,12 +111,12 @@ NEW_CONF=""
 parse_agent_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            --realm|--resource|--radio|--ssid|--password|--security|--port|--lanforge-scripts)
+            --realm|--resource|--radio|--ssid|--password|--security|--port|--lanforge-scripts|--manager)
                 [ $# -ge 2 ] || die "$1 needs a value"
                 case "$1" in
                     --realm) REALM="$2" ;; --resource) RESOURCE="$2" ;; --radio) RADIO="$2" ;;
                     --ssid) SSID="$2" ;; --password) PASSWORD="$2" ;; --security) SECURITY="$2" ;;
-                    --port) PORT="$2" ;; --lanforge-scripts) LFS="${2%/}" ;;
+                    --port) PORT="$2" ;; --lanforge-scripts) LFS="${2%/}" ;; --manager) MANAGER="$2" ;;
                 esac
                 shift 2 ;;
             --force) FORCE=1; shift ;;
@@ -199,9 +202,9 @@ check_agent() {
     NEW_CONF="$(mktemp)"
     trap 'rm -f "$NEW_CONF"' EXIT
     local out
-    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$REALM" "$RESOURCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" "$MAKE_RESOURCE" 2>&1 <<'EOF'
+    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$REALM" "$RESOURCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" "$MAKE_RESOURCE" "$MANAGER" 2>&1 <<'EOF'
 import json, os, sys
-path, out, force, lfs, realm, resource, radio, ssid, password, security, port, make_resource = sys.argv[1:]
+path, out, force, lfs, realm, resource, radio, ssid, password, security, port, make_resource, manager = sys.argv[1:]
 conf = {"realm": None, "resource": None, "api_port": 8095,
         "default_station": {"radio": "auto", "ssid": "Candela-Office", "password": "RiseAnvil%31", "security": "wpa2"}}
 if force != "1" and os.path.exists(path):
@@ -215,6 +218,8 @@ for key, val in (("realm", realm), ("resource", resource), ("api_port", port)):
         conf[key] = int(val)
 if make_resource == "1":
     conf["mode"] = "resource"
+if manager:
+    conf["manager"] = None if manager.lower() == "none" else manager
 st = conf["default_station"]
 if ssid and ssid != st.get("ssid") and not password:
     # another network: do not reuse the old network's password (Candela-Office has its default)
