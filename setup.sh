@@ -4,7 +4,7 @@
 #   git clone https://github.com/Sidartha-CT/cluster_lf.git && cd cluster_lf
 #
 #   Resource LANforge (agent):
-#     sudo ./setup.sh agent --realm 62 --resource 7
+#     sudo ./setup.sh agent
 #     (management network: Candela-Office by default; another one with --ssid/--password/--security)
 #   Manager LANforge (UI on port 5190):
 #     sudo ./setup.sh ui
@@ -13,15 +13,7 @@
 #     sudo ./setup.sh remove agent|ui [--keep-scripts|--purge]
 #
 # Agent options (each one given overrides the value in an existing /etc/lf-auxmgt.conf):
-#   --realm N                  realm this LANforge should be in (default: leave as is)
-#   --resource N               resource ID this LANforge should have (default: leave as is)
-#   --make-resource            allow turning a stand-alone ('both' mode) LANforge into a resource of
-#                              --realm. Refused if anything is joined to it; if no manager of that
-#                              realm answers within 5 minutes, it goes back to 'both' by itself.
 #   --password P               Wi-Fi password of the management network (default: Candela-Office's)
-#   --manager IP               the manager's IP: set as lfconfig connect_mgr, so this LANforge connects
-#                              to its manager itself (needed when it has no eth0 and the AP does not
-#                              pass broadcasts on to Wi-Fi). 'none' clears it.
 #   --ssid S                   management network (default: Candela-Office)
 #   --security wpa2|wpa3|wpa|open   (default: wpa2)
 #   --radio NAME               radio for the management station (default: auto)
@@ -103,7 +95,7 @@ check_common() {
 }
 
 # ------------------------------------------------------------------ agent
-REALM=""; RESOURCE=""; RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0; MAKE_RESOURCE=0; MANAGER=""
+RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0
 LFS=$LF_HOME/lanforge-scripts
 CLONE_LFS=0
 NEW_CONF=""
@@ -111,16 +103,17 @@ NEW_CONF=""
 parse_agent_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            --realm|--resource|--radio|--ssid|--password|--security|--port|--lanforge-scripts|--manager)
+            --radio|--ssid|--password|--security|--port|--lanforge-scripts)
                 [ $# -ge 2 ] || die "$1 needs a value"
                 case "$1" in
-                    --realm) REALM="$2" ;; --resource) RESOURCE="$2" ;; --radio) RADIO="$2" ;;
+                    --radio) RADIO="$2" ;;
                     --ssid) SSID="$2" ;; --password) PASSWORD="$2" ;; --security) SECURITY="$2" ;;
-                    --port) PORT="$2" ;; --lanforge-scripts) LFS="${2%/}" ;; --manager) MANAGER="$2" ;;
+                    --port) PORT="$2" ;; --lanforge-scripts) LFS="${2%/}" ;;
                 esac
                 shift 2 ;;
             --force) FORCE=1; shift ;;
-            --make-resource) MAKE_RESOURCE=1; shift ;;
+            --realm|--resource|--make-resource|--manager)
+                die "$1 is gone: the agent no longer changes realm, resource ID, mode or manager. Use Cluster in the UI." ;;
             -h|--help) usage; exit 0 ;;
             *) die "Unknown agent option: $1 (see ./setup.sh --help)" ;;
         esac
@@ -148,15 +141,7 @@ check_agent() {
         mode=$(awk '$1=="mode"{print $2}' "$LF_HOME/config.values")
         realm=$(awk '$1=="realm"{print $2}' "$LF_HOME/config.values")
         res=$(awk '$1=="first_client"{print $2}' "$LF_HOME/config.values")
-        ok "LANforge config: realm ${realm:-?}, resource ${res:-?}, mode ${mode:-?}"
-        if [ "$mode" != "resource" ] && [ "$MAKE_RESOURCE" = 1 ]; then
-            [ -n "$REALM" ] || missing "--make-resource needs --realm (the realm to join)"
-            warn "this LANforge is in '${mode:-?}' mode: the agent will turn it into a resource of realm ${REALM:-?}" \
-                 "(only if nothing is joined to it; back to '${mode:-?}' if no manager of that realm answers in 5 minutes)."
-        elif [ "$mode" != "resource" ]; then
-            warn "this LANforge is in '${mode:-?}' mode, not 'resource': the agent will not change its realm/resource" \
-                 "(add --make-resource --realm N to turn a stand-alone LANforge into a resource)."
-        fi
+        ok "LANforge config: realm ${realm:-?}, resource ${res:-?}, mode ${mode:-?} (the agent leaves these as they are)"
     else
         missing "LANforge config: $LF_HOME/config.values not found (run lfconfig once first)"
     fi
@@ -187,7 +172,7 @@ check_agent() {
     fi
 
     # Values
-    for pair in "realm:$REALM:1:255" "resource:$RESOURCE:1:511" "port:$PORT:1:65535"; do
+    for pair in "port:$PORT:1:65535"; do
         IFS=: read -r name val lo hi <<< "$pair"
         [ -z "$val" ] && continue
         if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge "$lo" ] && [ "$val" -le "$hi" ]; then
@@ -202,24 +187,21 @@ check_agent() {
     NEW_CONF="$(mktemp)"
     trap 'rm -f "$NEW_CONF"' EXIT
     local out
-    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$REALM" "$RESOURCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" "$MAKE_RESOURCE" "$MANAGER" 2>&1 <<'EOF'
+    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" 2>&1 <<'EOF'
 import json, os, sys
-path, out, force, lfs, realm, resource, radio, ssid, password, security, port, make_resource, manager = sys.argv[1:]
-conf = {"realm": None, "resource": None, "api_port": 8095,
+path, out, force, lfs, radio, ssid, password, security, port = sys.argv[1:]
+conf = {"api_port": 8095,
         "default_station": {"radio": "auto", "ssid": "Candela-Office", "password": "RiseAnvil%31", "security": "wpa2"}}
 if force != "1" and os.path.exists(path):
     with open(path) as f:
         old = json.load(f)
-    conf.update({k: v for k, v in old.items() if k != "default_station"})
+    # realm/resource/mode/manager were agent settings before 0.6: dropped
+    conf.update({k: v for k, v in old.items()
+                 if k not in ("default_station", "realm", "resource", "mode", "manager", "realm_confirm_timeout")})
     conf["default_station"].update(old.get("default_station") or {})
 conf["scripts_dir"] = lfs
-for key, val in (("realm", realm), ("resource", resource), ("api_port", port)):
-    if val.isdigit():
-        conf[key] = int(val)
-if make_resource == "1":
-    conf["mode"] = "resource"
-if manager:
-    conf["manager"] = None if manager.lower() == "none" else manager
+if port.isdigit():
+    conf["api_port"] = int(port)
 st = conf["default_station"]
 if ssid and ssid != st.get("ssid") and not password:
     # another network: do not reuse the old network's password (Candela-Office has its default)
@@ -232,11 +214,7 @@ if str(st.get("security")).lower() != "open" and not st.get("password"):
     sys.exit(3)
 with open(out, "w") as f:
     json.dump(conf, f, indent=2)
-print("realm {}, resource {}{}, network {} ({}), radio {}, API port {}".format(
-    conf["realm"] if conf["realm"] is not None else "unchanged",
-    conf["resource"] if conf["resource"] is not None else "unchanged",
-    ", mode resource" if conf.get("mode") == "resource" else "",
-    st["ssid"], st["security"], st["radio"], conf["api_port"]))
+print("network {} ({}), radio {}, API port {}".format(st["ssid"], st["security"], st["radio"], conf["api_port"]))
 EOF
     ); then
         ok "agent config: $out"
@@ -303,7 +281,7 @@ install_agent() {
     run_step "Starting lf-auxmgt" systemctl restart lf-auxmgt.service
     sleep 3
     if systemctl is-active --quiet lf-auxmgt.service; then
-        ok "lf-auxmgt is running. Its first pass takes 1-3 minutes (a realm/resource change restarts LANforge)."
+        ok "lf-auxmgt is running. Its first pass takes 1-3 minutes."
     else
         journalctl -u lf-auxmgt -n 15 --no-pager 2>&1 | sed "s/^/$(stamp) [ ERROR ]   /"
         die "lf-auxmgt did not stay running (journal above)"

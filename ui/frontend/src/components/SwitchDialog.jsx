@@ -60,8 +60,8 @@ export default function SwitchDialog({ open, dut, resources, onCancel, onConfirm
               return (
                 <TableRow key={r.key}>
                   <TableCell sx={cell}>
-                    <Typography variant="body2" sx={{ fontWeight: 600 }}>{r.eid} · {r.hostname}</Typography>
-                    <Typography variant="caption" color="text.secondary">{r.managerName} · {r.ip}</Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>{r.hostname || r.ip}</Typography>
+                    <Typography variant="caption" color="text.secondary">{r.ip} · realm {r.realm ?? '?'}{r.resource != null ? ` · ID ${r.resource}` : ''}</Typography>
                   </TableCell>
                   <TableCell sx={cell}>
                     <Typography variant="body2">{r.agent?.mgmt_station?.ssid || '-'}</Typography>

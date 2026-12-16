@@ -1,4 +1,4 @@
-// Thin client for the lf-auxmgt UI backend (ui/backend/server.py).
+// Thin client for the cluster_lf UI backend (ui/backend/server.py).
 
 async function request(path, options = {}) {
   const res = await fetch(path, {
@@ -26,11 +26,13 @@ export const listDuts = () => request('/api/duts')
 export const saveDut = (dut) => post('/api/duts', dut)
 export const deleteDut = (name) => request(`/api/duts/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
+// Move Aux mgt to another network: runs on each LANforge's lf-auxmgt agent
 export const startSwitch = (dut, targets) => post('/api/switch', { dut, targets })
-export const startRealm = (targets, confirmTimeout) =>
-  post('/api/realm', { targets, confirm_timeout: confirmTimeout })
 export const getJob = (ip) => request(`/api/job?ip=${encodeURIComponent(ip)}`)
 
+// Tasks the UI server runs over SSH
+export const startCluster = (body) => post('/api/cluster', body)
+export const startMode = (body) => post('/api/mode', body)
 export const startInstall = (body) => post('/api/install', body)
-export const getInstall = (id) => request(`/api/install?id=${encodeURIComponent(id)}`)
-export const listInstalls = () => request('/api/install')
+export const getTask = (id) => request(`/api/tasks?id=${encodeURIComponent(id)}`)
+export const listTasks = () => request('/api/tasks')
