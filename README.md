@@ -3,115 +3,137 @@
 Keeps every resource LANforge in a cluster reachable through an **Aux mgt** Wi-Fi
 station (no eth0 needed), and moves those stations to another network from one web page.
 
-The same repository is cloned on both kinds of LANforge:
+On any LANforge, it's a clone and one command:
 
-| LANforge | Folder used | What gets installed |
+```bash
+git clone https://github.com/Sidartha-CT/cluster_lf.git
+cd cluster_lf
+
+./setup.sh agent --realm 62 --resource <id>      # resource LANforge
+./setup.sh ui                                    # manager LANforge
+```
+
+Run it as root (`ssh root@<lanforge-ip>`, password `lanforge`).
+
+`setup.sh` **checks everything first**. Each check is logged as `[  OK   ]`, `[WARNING]` or `[MISSING]`.
+If anything is missing, it lists every problem and stops, without changing anything.
+Fix the problems and run the same command again.
+Everything is also written to `/var/log/cluster_lf-setup.log`.
+
+| LANforge | Command | Installs |
 |---|---|---|
-| **Resource** (every one in the cluster) | `agent/` + `lf-scripts/` | systemd service `lf-auxmgt` (agent API on port 8095) |
-| **Manager** (one per cluster) | `ui/` | systemd service `lf-auxmgt-ui` (web page on port 5190) |
+| **Resource** (every one in the cluster) | `./setup.sh agent ...` | service `lf-auxmgt` (agent API on port 8095) |
+| **Manager** (one per cluster) | `./setup.sh ui` | service `lf-auxmgt-ui` (web page on port 5190) |
+| any | `./setup.sh status` | nothing; shows what's installed and the agent's state |
+| any | `./setup.sh remove agent\|ui` | nothing; removes it again |
 
 ```
 cluster_lf/
-├── agent/                   resource LANforge: agent, install.sh, uninstall.sh, systemd unit
-├── lf-scripts/              copied into the resource's lanforge-scripts by agent/install.sh
+├── setup.sh                 the only script to run
+├── agent/                   the agent and its systemd unit
+├── lf-scripts/              copied into the resource's lanforge-scripts by ./setup.sh agent
 │   ├── create_station.py      -> lanforge-scripts/py-scripts/create_station.py
 │   └── station_profile.py     -> lanforge-scripts/py-json/station_profile.py
-└── ui/                      manager LANforge: backend, built web page, install.sh, uninstall.sh
+└── ui/                      the web page (backend + built frontend) and its systemd unit
 ```
 
 ---
 
-## 1. Resource LANforge: clone and install the agent
-
-Do this once on every resource LANforge.
-
-### Before you start
-
-- You can get a root shell on the box (`root` / `lanforge`), either at its desktop, or over SSH through eth0. A box cabled straight to your PC is at `192.168.1.101` by default.
-- The box is in **resource** mode, not manager or both.
-- You've picked a **free resource ID** in the cluster's realm.
-- The default management network is in range (Candela-Office unless you give `--ssid`).
-- The box can reach GitHub, to clone this repo and, if needed, `lanforge-scripts`. Without internet, copy the `cluster_lf` folder over instead (`scp -r`).
-
-### Clone and install
+## Resource LANforge: `./setup.sh agent`
 
 ```bash
-ssh root@<resource-ip>                     # password: lanforge
-cd /root
 git clone https://github.com/Sidartha-CT/cluster_lf.git
-cd cluster_lf/agent
-./install.sh --realm 62 --resource <id> --password '<Wi-Fi password>'
+cd cluster_lf
+./setup.sh agent --realm 62 --resource 7
 ```
 
-`install.sh` then:
+The management network defaults to Candela-Office (WPA2, with its password built in). For another network, add
+`--ssid '<ssid>' --password '<password>' --security wpa2|wpa3|wpa|open`.
 
-1. Uses `/home/lanforge/lanforge-scripts`. If it has no `py-scripts/`, it clones
-   `https://github.com/greearb/lanforge-scripts.git` there.
-2. Copies the two files from `lf-scripts/` into it:
-   - `create_station.py` to `lanforge-scripts/py-scripts/`
-   - `station_profile.py` to `lanforge-scripts/py-json/`
+### What it checks
 
-   The originals are saved once, as `<file>.orig-cluster_lf`. It then checks that `create_station.py` runs.
-   If it doesn't, for example with a too-old lanforge-scripts, it puts the originals back and stops.
+Anything missing is logged as `[MISSING]`.
+
+- **Running as root**, with `python3`, the python `requests` module, systemd and the `lanforge` user
+- **This repo is complete:** `lf-scripts/` and `agent/` files
+- **LANforge:**
+  - `/home/lanforge/serverctl.bash`
+  - `config.values`
+  - a `LANforgeGUI_*` folder (for the 8080 JSON API)
+  - Wi-Fi radios
+  - `ss`
+- **`lanforge-scripts`:** `/home/lanforge/lanforge-scripts`, or else `git` plus access to GitHub to clone it
+- **Your values:**
+  - realm from 1 to 255, resource from 1 to 511
+  - security is wpa2, wpa3, wpa or open
+  - a Wi-Fi password for a secured network (Candela-Office's is the default)
+- **Setup Mode** (`[WARNING]` only): a box in `both` or `manager` mode is told that the agent won't change its realm/resource
+
+### What it does after all checks pass
+
+1. If `/home/lanforge/lanforge-scripts` is missing, clones `https://github.com/greearb/lanforge-scripts.git` there.
+2. Copies `lf-scripts/create_station.py` to `lanforge-scripts/py-scripts/` and `lf-scripts/station_profile.py`
+   to `lanforge-scripts/py-json/`.
+   - The originals are saved once, as `<file>.orig-cluster_lf`.
+   - It then checks that `create_station.py` runs. If it doesn't, it puts the originals back and stops.
 3. Installs the agent to `/opt/lf-auxmgt` and writes `/etc/lf-auxmgt.conf` (mode 600).
-4. Enables and starts the `lf-auxmgt` service. From then on it runs on every boot.
+4. Enables and starts the `lf-auxmgt` service, and checks that it stays running. From then on it runs on every boot.
 
-### Check it
-
-The first run takes one to three minutes. Changing the realm or resource restarts LANforge.
-
-```bash
-journalctl -u lf-auxmgt -f                                                  # follow the steps
-curl -s http://localhost:8095/api/status | python3 -m json.tool | head -30  # look for "state": "ready"
-```
-
-The box should then show as **Ready** in the UI. After that, eth0 can be unplugged.
+The agent's first pass takes one to three minutes; a realm/resource change restarts LANforge. Follow it with
+`journalctl -u lf-auxmgt -f`, or `./setup.sh status`. The box then shows as **Ready** in the UI, and eth0 can be unplugged.
 
 ### Options
 
 | Option | Default |
 |---|---|
 | `--realm N` / `--resource N` | leave as configured on the box |
-| `--password P` | required for a secured network; kept only in `/etc/lf-auxmgt.conf`, never in this repo |
+| `--password P` | Candela-Office's password; saved in `/etc/lf-auxmgt.conf` (root only) |
 | `--ssid S` / `--security wpa2\|wpa3\|wpa\|open` | `Candela-Office` / `wpa2` |
 | `--radio NAME` | `auto`: try the box's usable radios, best first, until one connects |
 | `--lanforge-scripts DIR` | `/home/lanforge/lanforge-scripts` |
 | `--port N` | `8095`; the UI expects 8095 |
 | `--force` | start from the defaults instead of the existing `/etc/lf-auxmgt.conf` |
 
-Re-running `install.sh` keeps the existing config and changes only the options you pass.
-
-### Update and remove
-
-```bash
-cd /root/cluster_lf && git pull && cd agent && ./install.sh    # update: same command, no options needed
-/opt/lf-auxmgt/uninstall.sh                                     # remove; restores the original lanforge-scripts files
-/opt/lf-auxmgt/uninstall.sh --keep-scripts                      # remove, but leave lf-scripts' copies in place
-```
+Running it again keeps the existing config and changes only the options you pass. To update:
+`git pull && ./setup.sh agent`.
 
 ---
 
-## 2. Manager LANforge: clone and host the UI
-
-Do this once, on the manager LANforge or any Linux box on the same network.
+## Manager LANforge: `./setup.sh ui`
 
 ```bash
-ssh root@<manager-ip>                      # password: lanforge
-cd /root
 git clone https://github.com/Sidartha-CT/cluster_lf.git
-cd cluster_lf/ui
-./install.sh
+cd cluster_lf
+./setup.sh ui
 ```
 
-The page is then served at `http://<manager-ip>:5190` and `http://localhost:5190`.
-The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
+### What it checks and does
 
+- **Checks:**
+  - running as root, with `python3`, `requests`, systemd and the `lanforge` user
+  - the backend and the built page are in the repo
+  - port 5190 is free
+- **Installs** into `/home/lanforge/lf-auxmgt-ui`, then enables and starts `lf-auxmgt-ui`.
+- **Waits** until the page answers, then logs the addresses to open: `http://<this box's IP>:5190` and `http://localhost:5190`.
+
+### Using the page
+
+- The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
 - **Finding LANforges:** the UI finds managers with LANforge's own UDP discovery on port 4002. Broadcasts don't cross routers, so it sees the managers in its own network. Use **Add by IP** for others.
-- **Networks:** networks you add in the UI (SSID, password, security, band) are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/`. They're kept across updates.
+- **Networks:** networks you add in the page are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/`. They're kept across updates.
+
+To update: `git pull && ./setup.sh ui`.
+
+---
+
+## Status and removal
 
 ```bash
-cd /root/cluster_lf && git pull && cd ui && ./install.sh       # update
-cd /root/cluster_lf/ui && ./uninstall.sh                         # remove (--purge also deletes saved networks)
+./setup.sh status                       # services installed/enabled/running, and the agent's state and station
+./setup.sh remove agent                 # also restores the original lanforge-scripts files
+./setup.sh remove agent --keep-scripts  # leaves lf-scripts' copies in lanforge-scripts
+./setup.sh remove ui                    # keeps the saved networks
+./setup.sh remove ui --purge            # also deletes the saved networks
 ```
 
 ---
@@ -123,7 +145,7 @@ cd /root/cluster_lf/ui && ./uninstall.sh                         # remove (--pur
 1. Waits for LANforge (port 4001), and starts it with `serverctl.bash` if needed.
 2. Waits for the JSON API (port 8080), and starts the GUI headless if nothing answers.
 3. If `realm`/`resource` in `/etc/lf-auxmgt.conf` differ from `/home/lanforge/config.values`, runs lfconfig and restarts LANforge.
-   It only does this in **resource** mode. In both or manager mode it logs a warning and leaves the values alone.
+   It only does this in **resource** mode.
 4. Finishes a network switch that a reboot interrupted (see below).
 5. Keeps the existing Aux mgt station if it has an IP. Otherwise it creates `sta0000` on the default network with Aux mgt + Aux mgt lite.
 

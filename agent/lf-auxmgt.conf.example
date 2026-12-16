@@ -6,7 +6,7 @@
   "default_station": {
     "radio": "auto",
     "ssid": "Candela-Office",
-    "password": "<Wi-Fi password>",
+    "password": "RiseAnvil%31",
     "security": "wpa2"
   }
 }

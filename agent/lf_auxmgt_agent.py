@@ -73,12 +73,12 @@ DEFAULT_CONFIG = {
     # A switch waiting for its manager is saved here, so a reboot or restart resumes it.
     "state_dir": "/var/lib/lf-auxmgt",
     # This LANforge's lanforge-scripts, with cluster_lf's create_station.py and
-    # station_profile.py copied in by install.sh.
+    # station_profile.py copied in by setup.sh.
     "scripts_dir": "/home/lanforge/lanforge-scripts",
     "default_station": {
         "radio": "auto",      # "auto": create_station.py tries this box's radios until one connects
         "ssid": "Candela-Office",
-        "password": "",       # set by install.sh --password (kept out of the repo)
+        "password": "RiseAnvil%31",
         "security": "wpa2",
     },
 }
@@ -444,7 +444,7 @@ class Agent:
         d = self.config["default_station"]
         if str(d.get("security") or "open").lower() != "open" and not d.get("password"):
             raise RuntimeError("No password for the default network {}: set default_station.password in "
-                               "/etc/lf-auxmgt.conf (or re-run install.sh --password ...)".format(d.get("ssid")))
+                               "/etc/lf-auxmgt.conf (or re-run ./setup.sh agent --password ...)".format(d.get("ssid")))
         radio = str(d.get("radio") or "auto").strip()
         self.set_boot("running", "station", "creating {} on {}".format(d["ssid"], radio))
         if not self.create_station(radio, d["ssid"], d.get("password"), d.get("security"),
