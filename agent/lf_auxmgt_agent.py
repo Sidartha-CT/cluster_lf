@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -67,6 +67,7 @@ MANAGER_PORT = 4002
 # Station names: the default (boot) station and the DUT station alternate
 # between these two, so the old one can stay up until the new one works.
 STATION_START_IDS = (0, 100)
+STATION_IDS = (0, 100, 200, 300)   # names the agent may use for its own stations
 
 DEFAULT_CONFIG = {
     "realm": None,            # None = leave as configured on this box
@@ -423,6 +424,23 @@ class Agent:
             }
         return out
 
+    @staticmethod
+    def is_down(s):
+        return str(s.get("down")).lower() == "true"
+
+    def owned(self, s):
+        """Did this agent make (or take over) station s? Known by name AND network: a station
+        of the same name that someone set up by hand on another network is not the agent's."""
+        net = (self.read_state("station_nets.json") or {}).get(s["name"])
+        if not net:
+            return False
+        return not s.get("ssid") or s["ssid"] == "[BLANK]" or not net.get("ssid") or s["ssid"] == net["ssid"]
+
+    def forget_station(self, name):
+        nets = self.read_state("station_nets.json") or {}
+        if nets.pop(name, None) is not None:
+            self.write_state("station_nets.json", nets)
+
     def mgmt_station(self, stations=None):
         aux = [s for s in (stations if stations is not None else self.stations()) if s["aux_mgt"]]
         aux.sort(key=lambda s: (s["ip"] is None, s["down"]))
@@ -529,25 +547,126 @@ class Agent:
             self.remove_state("unsynced.json")
 
     def manager_stations(self):
-        """Station names the manager has on file for this resource ([] if it can't be read)."""
+        """{name: {"ssid", "aux_mgt"}} of the stations the manager has on file for this
+        resource ({} if it can't be read). This is the copy it pushes back on a reconnect."""
         ip = self.manager_ip()
         if not ip or not manager_links():
-            return []
+            return {}
         try:
-            r = requests.get("http://{}:8080/port/1/{}/list?fields=alias,port+type".format(ip, self.resource), timeout=5)
+            r = requests.get("http://{}:8080/port/1/{}/list?fields=alias,port+type,ssid,port_cur_flags_h".format(
+                ip, self.resource), timeout=5)
             data = r.json() if r.status_code == 200 else {}
         except (requests.RequestException, ValueError):
-            return []
-        return [eid.split(".")[-1] for eid, info in entries(data, "interfaces", "interface").items()
-                if eid and info.get("port type") == "WIFI-STA"]
+            return {}
+        out = {}
+        for eid, info in entries(data, "interfaces", "interface").items():
+            if eid and info.get("port type") == "WIFI-STA":
+                try:
+                    high = int(str(info.get("port_cur_flags_h") or "0"), 16)
+                except ValueError:
+                    high = 0
+                out[eid.split(".")[-1]] = {"ssid": info.get("ssid") or None,
+                                           "aux_mgt": bool(high & (AUX_MGT_FLAG >> 32))}
+        return out
 
     def remove_leftovers(self, keep):
-        """Delete the agent's other station (sta0000/sta0100) here and in the manager's copy."""
-        names = {s["name"] for s in self.stations()} | set(self.manager_stations())
-        for name in AGENT_STATIONS:
-            if name != keep and name in names:
+        """Delete the agent's own other stations here and in the manager's copy. Only stations
+        the agent made: one of the same name set up by hand on another network is left alone."""
+        local = {s["name"]: s for s in self.stations()}
+        mgr = self.manager_stations()
+        nets = self.read_state("station_nets.json") or {}
+        for name in sorted(nets):
+            if name == keep:
+                continue
+            s = local.get(name)
+            if s is not None and not self.owned(s):
+                continue
+            if s is None and name in mgr and not self.owned({"name": name, "ssid": mgr[name]["ssid"]}):
+                continue
+            if s is not None or name in mgr:
                 self.delete_station(name)
                 self.step("Removed the leftover station {}".format(name))
+            self.forget_station(name)
+
+    def free_station_id(self, avoid=()):
+        """A station number for a new agent station: a name that is free here and in the
+        manager's copy, or one the agent already owns (create_station.py replaces it)."""
+        local = {s["name"]: s for s in self.stations()}
+        mgr = self.manager_stations()
+        for i in STATION_IDS:
+            name = "sta{:04d}".format(i)
+            if name in avoid:
+                continue
+            s = local.get(name)
+            if s is not None:
+                if self.owned(s):
+                    return i
+                continue
+            if name not in mgr or self.owned({"name": name, "ssid": mgr[name]["ssid"]}):
+                return i
+        raise RuntimeError("No free station name ({})".format(", ".join("sta{:04d}".format(i) for i in STATION_IDS)))
+
+    def check_manager_copy(self, name):
+        """The manager's copy of the management station must have Aux mgt, or the next
+        reconnect turns it off (and without eth0 cuts the box off). Puts it there if missing."""
+        if not manager_links():
+            return
+        mgr = self.manager_stations()
+        if not mgr:
+            return
+        if name not in mgr:
+            self.step("The manager has no copy of {}: sending it".format(name), logging.WARNING)
+            self.mark_unsynced(name)
+            self.resync_manager()
+        elif not mgr[name]["aux_mgt"]:
+            self.step("The manager's copy of {} has no Aux mgt: sending it".format(name), logging.WARNING)
+            if not self.manager_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
+                                                 "current_flags": AUX_MGT_FLAG | AUX_MGT_LITE_FLAG,
+                                                 "interest": INTEREST_AUX_MGT}):
+                self.mark_unsynced(name)
+
+    def radio_order(self, preferred, ssid):
+        """Radios to try for a station on `ssid`. A radio with an admin-up station on another
+        network is busy: it is tuned to that network's channel, so a station for `ssid` on it
+        rarely connects."""
+        stations = self.stations()
+        busy = {s["radio"] for s in stations
+                if not self.is_down(s) and s.get("ssid") not in (None, "", "[BLANK]") and s["ssid"] != ssid}
+        if not busy or (preferred != "auto" and preferred not in busy):
+            return [preferred]
+        same = [s["radio"] for s in stations if s.get("ssid") == ssid and s["radio"] not in busy]
+        names = [r["name"] for r in self.radios().values()
+                 if str(r.get("phantom")).lower() != "true" and not r["name"].endswith("c")]
+        free = sorted((n for n in names if n not in busy), key=lambda n: (not n.startswith("wiphy"), n))
+        order = list(dict.fromkeys(same + free))[:3]
+        self.step("Radio {} is busy on another network; trying {}".format(
+            ", ".join(sorted(busy)), ", ".join(order) or "nothing"), logging.WARNING)
+        return order
+
+    def adopt_station(self, candidates):
+        """A station that is already up with an IP on one of the candidate networks (set up
+        by hand, or left from before) gets Aux mgt, through the manager first, instead of a
+        new station being made next to it."""
+        ssids = [net.get("ssid") for _, net in candidates]
+
+        def on_candidates():
+            return [s for s in self.stations() if s.get("ssid") in ssids and not self.is_down(s)]
+        if not on_candidates():
+            return None
+        # After a boot LANforge brings stations up slowly: give them a minute for an IP.
+        wait_until(lambda: any(s["ip"] for s in on_candidates()), 60, interval=5, what="station ip")
+        for what, net in candidates:
+            for s in on_candidates():
+                if s["ssid"] != net.get("ssid") or not s["ip"]:
+                    continue
+                self.step("Using the existing station {} on the {} {} (IP {}): turning Aux mgt on".format(
+                    s["eid"], what, s["ssid"], s["ip"]))
+                self.remember_station(s["name"], dict(net, radio=s["radio"]))
+                self.set_aux(s["name"], True)
+                if wait_until(lambda: (self.station(s["name"]) or {}).get("aux_mgt"), 20, what="aux on"):
+                    return self.station(s["name"])
+                self.step("Could not turn Aux mgt on for {}".format(s["eid"]), logging.WARNING)
+        return None
 
     def set_aux(self, name, on, local=True):
         flags = (AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if on else 0
@@ -586,7 +705,8 @@ class Agent:
                   + ("" if mgr else "   (no manager link: on this box only)"))
         try:
             proc = subprocess.run(cmd, cwd=os.path.dirname(script), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, timeout=900)
+                                  stderr=subprocess.STDOUT, text=True,
+                                  timeout=int(self.config.get("station_timeout") or 240))
         except subprocess.TimeoutExpired:
             self.step("create_station.py timed out", logging.ERROR)
             return False
@@ -614,12 +734,13 @@ class Agent:
                     s["eid"], s["ssid"], s["radio"], s["ip"]))
                 self.after_station(s["name"])
                 return
-            self.step("Management station {} has no IP; replacing it with the default station".format(mgmt["eid"]),
+            self.step("Management station {} has no IP; looking for another one".format(mgmt["eid"]),
                       logging.WARNING)
-            # Only one admin-up Aux mgt port is allowed per resource.
+            # Only one admin-up Aux mgt port is allowed per resource: turn it off on the broken
+            # ones (they are not deleted: a station someone set up by hand stays).
             for s in self.stations():
-                if s["aux_mgt"] and s["name"] != "sta0000":
-                    self.delete_station(s["name"])
+                if s["aux_mgt"]:
+                    self.set_aux(s["name"], False)
 
         # The network this box was last moved to (Move to network) first, so a box without
         # eth0 comes back where its manager is; then the default network.
@@ -630,31 +751,43 @@ class Agent:
         d = self.config["default_station"]
         if not last or last.get("ssid") != d.get("ssid"):
             candidates.append(("default network", d))
+        # A station already up on one of these networks: give it Aux mgt instead of a new one.
+        s = self.adopt_station(candidates)
+        if s:
+            self.step("Management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+            self.after_station(s["name"])
+            return
         errors = []
         for what, net in candidates:
             if str(net.get("security") or "open").lower() != "open" and not net.get("password"):
                 errors.append("no password for {}".format(net.get("ssid")))
                 continue
-            radio = str(net.get("radio") or "auto").strip()
-            self.set_boot("running", "station", "creating {} on {}".format(net["ssid"], radio))
-            self.step("Creating the management station on the {} {} ({})".format(what, net["ssid"], radio))
-            if self.station("sta0000"):
-                self.delete_station("sta0000")
-            ok = self.create_station(radio, net["ssid"], net.get("password"), net.get("security"),
-                                     STATION_START_IDS[0], aux=True, bssid=net.get("bssid"))
-            s = self.station("sta0000")
-            if ok and s and s["ip"] and s["aux_mgt"]:
-                self.step("Management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
-                self.after_station(s["name"])
-                return
-            errors.append("{} did not come up".format(net["ssid"]))
-            self.step("The station on {} did not come up".format(net["ssid"]), logging.WARNING)
+            for radio in self.radio_order(str(net.get("radio") or "auto").strip(), net["ssid"]):
+                self.set_boot("running", "station", "creating {} on {}".format(net["ssid"], radio))
+                self.step("Creating the management station on the {} {} ({})".format(what, net["ssid"], radio))
+                start_id = self.free_station_id()
+                name = "sta{:04d}".format(start_id)
+                if self.station(name):
+                    self.delete_station(name)
+                ok = self.create_station(radio, net["ssid"], net.get("password"), net.get("security"),
+                                         start_id, aux=True, bssid=net.get("bssid"))
+                s = self.station(name)
+                if ok and s and s["ip"] and s["aux_mgt"]:
+                    self.step("Management station {} up ({} on {}, IP {})".format(s["eid"], s["ssid"], s["radio"], s["ip"]))
+                    self.after_station(s["name"])
+                    return
+                errors.append("{} on {} did not come up".format(net["ssid"], radio))
+                self.step("The station on {} ({}) did not come up".format(net["ssid"], radio), logging.WARNING)
+                if s and self.owned(s):
+                    self.delete_station(name)
+                    self.forget_station(name)
         raise RuntimeError("No management station: " + "; ".join(errors))
 
     def after_station(self, name):
         """The management station works: bring the manager's copy up to date and drop leftovers."""
         if manager_links():
             self.resync_manager()
+            self.check_manager_copy(name)
             self.remove_leftovers(keep=name)
 
     def boot_once(self, _request=None):
@@ -675,13 +808,44 @@ class Agent:
             return False
 
     def boot_sequence(self):
-        """Run the boot steps at service start, retrying every minute until they succeed."""
+        """Run the boot steps at service start, retrying every minute until they succeed;
+        then keep watching the management station every minute."""
+        no_ip = 0
         while True:
-            with self.lock:
-                self.job = self.new_job("boot", {})
-                if self.boot_once():
-                    return
+            if self.boot.get("state") != "ready":
+                with self.lock:
+                    self.job = self.new_job("boot", {})
+                    self.boot_once()
+                time.sleep(60)
+                continue
             time.sleep(60)
+            if not self.lock.acquire(blocking=False):
+                continue                       # a switch or realm change is running
+            try:
+                no_ip = self.watch_once(no_ip)
+            except Exception as e:
+                log.warning("watch: %s", e)
+            finally:
+                self.lock.release()
+
+    def watch_once(self, no_ip):
+        """One check while ready. The management station lost (e.g. a manager push turned its
+        Aux mgt off) or without an IP for 5 checks in a row: run the boot steps again. Linked:
+        make sure the manager's copy keeps Aux mgt on it. Returns the new no-IP count."""
+        if not self.api_up():
+            return no_ip
+        mgmt = self.mgmt_station()
+        if mgmt and mgmt["ip"]:
+            self.check_manager_copy(mgmt["name"])
+            return 0
+        no_ip = no_ip + 1 if mgmt else 5
+        if no_ip >= 5:
+            self.job = self.new_job("boot", {})
+            self.step("No working management station ({}): running the boot steps again".format(
+                "Aux mgt is off on every station" if not mgmt else mgmt["eid"] + " has no IP"), logging.WARNING)
+            self.boot_once()
+            return 0
+        return no_ip
 
     def new_job(self, kind, request):
         return {"id": uuid.uuid4().hex[:8], "kind": kind, "state": "running", "started": time.time(),
@@ -955,8 +1119,7 @@ class Agent:
             if old:
                 self.step("Current management station: {} ({} on {}, IP {})".format(
                     old["eid"], old["ssid"], old["radio"], old["ip"]))
-            new_start = STATION_START_IDS[1] if not old or old["name"] != "sta{:04d}".format(STATION_START_IDS[1]) \
-                else STATION_START_IDS[0]
+            new_start = self.free_station_id(avoid={old["name"]} if old else ())
             new_name = "sta{:04d}".format(new_start)
 
             # 1. new station, no Aux mgt yet (create_station.py removes a stale one of that name)

@@ -277,6 +277,17 @@ install_agent() {
     ok "agent -> $AGENT_DEST/lf_auxmgt_agent.py"
     mv "$NEW_CONF" "$AGENT_CONF" && chmod 600 "$AGENT_CONF" || die "could not write $AGENT_CONF"
     ok "config -> $AGENT_CONF"
+    # A network given here now is newer than the one saved by an earlier "Move to network":
+    # drop that one, or the agent would still try it first.
+    if [ -n "$SSID" ] && [ -f "$AGENT_STATE/last_network.json" ]; then
+        local last_ssid
+        last_ssid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ssid") or "")' \
+                    "$AGENT_STATE/last_network.json" 2>/dev/null)
+        if [ "$last_ssid" != "$SSID" ]; then
+            rm -f "$AGENT_STATE/last_network.json"
+            ok "forgot the last network '$last_ssid' (Move to network): '$SSID' is tried first now"
+        fi
+    fi
 
     local port
     port=$(python3 -c "import json;print(json.load(open('$AGENT_CONF')).get('api_port',8095))")

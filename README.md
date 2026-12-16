@@ -203,10 +203,16 @@ To update: `git pull && ./setup.sh ui`.
    The old values are saved first: if no manager of the new realm is reached within 5 minutes, they are put back.
 4. Finishes a network switch that a reboot interrupted (see below).
 5. Finishes a realm change that a reboot interrupted (see below).
-6. Keeps the existing Aux mgt station if it has an IP. Otherwise it creates `sta0000` with Aux mgt + Aux mgt lite:
-   first on the last network it was moved to from the UI, then on the default network.
+6. Keeps the existing Aux mgt station if it has an IP. Otherwise:
+   - a station that is already up with an IP on the last or the default network (also one set up by hand) gets Aux mgt + Aux mgt lite;
+   - else it creates a station with Aux mgt + Aux mgt lite, first on the last network it was moved to from the UI, then on the default network.
+     A radio that already has an up station on another network is skipped, and each try gives up after 4 minutes (`station_timeout`).
 
-It retries every 60 seconds until all of this succeeds.
+It retries every 60 seconds until all of this succeeds. After that it checks every minute:
+if the manager's copy of the management station has lost Aux mgt it sends it again, and if no station has Aux mgt
+(or the management station has no IP for 5 minutes) it runs these steps again.
+
+`./setup.sh agent --ssid ...` also forgets a different network saved by an earlier Move to network, so the new one is tried first.
 
 ### Keeping the manager's copy in step
 
@@ -217,7 +223,8 @@ So the agent sends every station change (create, Aux mgt on/off, up/down, delete
 The manager updates its copy and forwards the change to the resource.
 When no manager can be reached (during a switch, or after a rollback), the agent makes the change locally, notes the station in `/var/lib/lf-auxmgt/unsynced.json`,
 and sends its current settings to the manager as soon as the link is back.
-Leftover management stations from earlier runs (`sta0000`/`sta0100`) are removed on both sides; other stations are left alone.
+Leftover stations the agent made itself are removed on both sides. A station counts as the agent's only when both its name and its network match
+what the agent made, so stations set up by hand are never deleted, even when they are called `sta0000` or `sta0100`.
 
 ### Moving to another network (from the UI)
 
