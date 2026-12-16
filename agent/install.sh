@@ -21,14 +21,16 @@
 #
 # What it does:
 #   1. makes sure DIR/py-scripts exists (clones lanforge-scripts if it does not);
-#   2. copies cluster_lf's create_station.py and station_profile.py into it, keeping
-#      the originals as <file>.orig-cluster_lf, and checks create_station.py runs;
+#   2. copies lf-scripts/create_station.py to DIR/py-scripts/ and lf-scripts/station_profile.py
+#      to DIR/py-json/, keeping the originals as <file>.orig-cluster_lf, and checks
+#      that create_station.py runs;
 #   3. installs the agent to /opt/lf-auxmgt, writes /etc/lf-auxmgt.conf and
 #      enables + starts the lf-auxmgt service (it runs again on every boot).
 set -euo pipefail
 
 LFS_URL="https://github.com/greearb/lanforge-scripts.git"
 LFS=/home/lanforge/lanforge-scripts
+# Files in this repo's lf-scripts/ and where each goes inside lanforge-scripts.
 OVERLAY_FILES="py-scripts/create_station.py py-json/station_profile.py"
 BACKUP_SUFFIX=".orig-cluster_lf"
 DEST=/opt/lf-auxmgt
@@ -116,7 +118,7 @@ restore_backups() {
     done
 }
 for f in $OVERLAY_FILES; do
-    src="$REPO/lanforge-scripts/$f"; dst="$LFS/$f"
+    src="$REPO/lf-scripts/$(basename "$f")"; dst="$LFS/$f"
     [ -f "$src" ] || { echo "Missing $src in this clone" >&2; exit 1; }
     if [ -f "$dst" ] && [ ! -f "$dst$BACKUP_SUFFIX" ] && ! cmp -s "$src" "$dst"; then
         cp -p "$dst" "$dst$BACKUP_SUFFIX"

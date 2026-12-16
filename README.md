@@ -3,50 +3,71 @@
 Keeps every resource LANforge in a cluster reachable through an **Aux mgt** Wi-Fi
 station (no eth0 needed), and moves those stations to another network from one web page.
 
-| Folder | Runs on | What it is |
+The same repository is cloned on both kinds of LANforge:
+
+| LANforge | Folder used | What gets installed |
 |---|---|---|
-| `agent/` | every **resource** LANforge | systemd service `lf-auxmgt`. On every boot it brings LANforge up, sets realm/resource, and keeps one Aux mgt + Aux mgt lite station up. It also switches that station to another network when the UI asks. |
-| `ui/` | a **manager** LANforge (or any Linux box on the same network) | systemd service `lf-auxmgt-ui` on port 5190. It finds every LANforge manager on the network, shows their resources, and moves selected resources to a network. |
-| `lanforge-scripts/` | copied into each resource's `lanforge-scripts` | `create_station.py` (Aux mgt, auto radio, realm/resource options) and `station_profile.py` (empty event-log fix). The agent creates stations with them. |
+| **Resource** (every one in the cluster) | `agent/` + `lf-scripts/` | systemd service `lf-auxmgt` (agent API on port 8095) |
+| **Manager** (one per cluster) | `ui/` | systemd service `lf-auxmgt-ui` (web page on port 5190) |
 
-## Resource LANforge: install the agent (once per box)
+```
+cluster_lf/
+├── agent/                   resource LANforge: agent, install.sh, uninstall.sh, systemd unit
+├── lf-scripts/              copied into the resource's lanforge-scripts by agent/install.sh
+│   ├── create_station.py      -> lanforge-scripts/py-scripts/create_station.py
+│   └── station_profile.py     -> lanforge-scripts/py-json/station_profile.py
+└── ui/                      manager LANforge: backend, built web page, install.sh, uninstall.sh
+```
 
-**Before you start:**
+---
 
-- You can reach the box once over SSH (`root` / `lanforge`): eth0 on a network you can reach, or cabled to your PC (default `192.168.1.101`).
+## 1. Resource LANforge: clone and install the agent
+
+Do this once on every resource LANforge.
+
+### Before you start
+
+- You can get a root shell on the box (`root` / `lanforge`), either at its desktop, or over SSH through eth0. A box cabled straight to your PC is at `192.168.1.101` by default.
 - The box is in **resource** mode, not manager or both.
 - You've picked a **free resource ID** in the cluster's realm.
 - The default management network is in range (Candela-Office unless you give `--ssid`).
-- The box has `python3` with `requests`, which LANforge builds include. You need `git` too if the box has no `/home/lanforge/lanforge-scripts` yet.
+- The box can reach GitHub, to clone this repo and, if needed, `lanforge-scripts`. Without internet, copy the `cluster_lf` folder over instead (`scp -r`).
 
-**Install:**
+### Clone and install
 
 ```bash
-ssh root@<resource-ip>
+ssh root@<resource-ip>                     # password: lanforge
+cd /root
 git clone https://github.com/Sidartha-CT/cluster_lf.git
 cd cluster_lf/agent
 ./install.sh --realm 62 --resource <id> --password '<Wi-Fi password>'
 ```
 
-What `install.sh` does:
+`install.sh` then:
 
 1. Uses `/home/lanforge/lanforge-scripts`. If it has no `py-scripts/`, it clones
    `https://github.com/greearb/lanforge-scripts.git` there.
-2. Copies `lanforge-scripts/py-scripts/create_station.py` and `lanforge-scripts/py-json/station_profile.py`
-   from this repo into it.
-   - The originals are saved once, as `<file>.orig-cluster_lf`.
-   - It then checks that `create_station.py` runs. If it doesn't, for example with a too-old lanforge-scripts, it puts the originals back and stops.
+2. Copies the two files from `lf-scripts/` into it:
+   - `create_station.py` to `lanforge-scripts/py-scripts/`
+   - `station_profile.py` to `lanforge-scripts/py-json/`
+
+   The originals are saved once, as `<file>.orig-cluster_lf`. It then checks that `create_station.py` runs.
+   If it doesn't, for example with a too-old lanforge-scripts, it puts the originals back and stops.
 3. Installs the agent to `/opt/lf-auxmgt` and writes `/etc/lf-auxmgt.conf` (mode 600).
 4. Enables and starts the `lf-auxmgt` service. From then on it runs on every boot.
 
-Watch the first run, which takes one to three minutes. A realm/resource change restarts LANforge.
+### Check it
+
+The first run takes one to three minutes. Changing the realm or resource restarts LANforge.
 
 ```bash
-journalctl -u lf-auxmgt -f
-curl -s http://localhost:8095/api/status | python3 -m json.tool | head -30    # "state": "ready"
+journalctl -u lf-auxmgt -f                                                  # follow the steps
+curl -s http://localhost:8095/api/status | python3 -m json.tool | head -30  # look for "state": "ready"
 ```
 
-Once the box shows as **Ready** in the UI, eth0 can be unplugged.
+The box should then show as **Ready** in the UI. After that, eth0 can be unplugged.
+
+### Options
 
 | Option | Default |
 |---|---|
@@ -60,11 +81,44 @@ Once the box shows as **Ready** in the UI, eth0 can be unplugged.
 
 Re-running `install.sh` keeps the existing config and changes only the options you pass.
 
-**Update:** `cd cluster_lf && git pull && cd agent && ./install.sh`
+### Update and remove
 
-**Remove:** `/opt/lf-auxmgt/uninstall.sh`. This also restores the original `lanforge-scripts` files. Add `--keep-scripts` to leave them as they are.
+```bash
+cd /root/cluster_lf && git pull && cd agent && ./install.sh    # update: same command, no options needed
+/opt/lf-auxmgt/uninstall.sh                                     # remove; restores the original lanforge-scripts files
+/opt/lf-auxmgt/uninstall.sh --keep-scripts                      # remove, but leave lf-scripts' copies in place
+```
 
-### What the agent does at every boot
+---
+
+## 2. Manager LANforge: clone and host the UI
+
+Do this once, on the manager LANforge or any Linux box on the same network.
+
+```bash
+ssh root@<manager-ip>                      # password: lanforge
+cd /root
+git clone https://github.com/Sidartha-CT/cluster_lf.git
+cd cluster_lf/ui
+./install.sh
+```
+
+The page is then served at `http://<manager-ip>:5190` and `http://localhost:5190`.
+The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
+
+- **Finding LANforges:** the UI finds managers with LANforge's own UDP discovery on port 4002. Broadcasts don't cross routers, so it sees the managers in its own network. Use **Add by IP** for others.
+- **Networks:** networks you add in the UI (SSID, password, security, band) are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/`. They're kept across updates.
+
+```bash
+cd /root/cluster_lf && git pull && cd ui && ./install.sh       # update
+cd /root/cluster_lf/ui && ./uninstall.sh                         # remove (--purge also deletes saved networks)
+```
+
+---
+
+## How it works
+
+### Agent, at every boot
 
 1. Waits for LANforge (port 4001), and starts it with `serverctl.bash` if needed.
 2. Waits for the JSON API (port 8080), and starts the GUI headless if nothing answers.
@@ -87,23 +141,7 @@ The UI sends one request to the agent (`POST :8095/api/switch`). The agent does 
 
 The pending switch is saved in `/var/lib/lf-auxmgt`, so a reboot during step 3 still finishes or rolls back.
 
-## Manager LANforge: host the UI
-
-```bash
-ssh root@<manager-ip>
-git clone https://github.com/Sidartha-CT/cluster_lf.git
-cd cluster_lf/ui
-./install.sh
-```
-
-The page is then served at `http://<manager-ip>:5190` and `http://localhost:5190`. The built page (`ui/frontend/dist`) is in the repo, so the box doesn't need Node.js.
-
-- **Finding LANforges:** the UI finds managers with LANforge's own UDP discovery on port 4002. Broadcasts don't cross routers, so it sees the managers in its own network. Use **Add by IP** for others.
-- **Networks:** networks you add in the UI (SSID, password, security, band) are stored in `/home/lanforge/lf-auxmgt-ui/backend/data/`. They're kept across re-installs.
-- **Update:** `git pull && ./install.sh`
-- **Remove:** `./uninstall.sh`, or `./uninstall.sh --purge` to also delete the saved networks.
-
-### Changing the UI
+## Changing the UI
 
 ```bash
 cd ui/frontend
