@@ -115,31 +115,33 @@ cd cluster_lf
 
 ### Using the page
 
-One page of cards, one per LANforge system: managers and resources of every realm, joined or not.
-The coloured bar and the **Realm** chip show the realm, so the LANforges of one cluster read as a group.
+LANforges are grouped by cluster: each manager with its resources under a **Realm N · manager** heading,
+then **Not clustered** (stand-alone LANforges and resources with no manager found). The coloured bar is the realm.
 
-Each card shows:
-- **Type:** `Both` (manager + resource 1), `Manager` (manager only) or `Resource`, and its **ID**.
-  A dashed type means it couldn't be read (the manager's API on 8080 doesn't answer).
-- **Cluster:** `Joined to <manager>`, `Not joined`, `Manages N LANforges` or `Stand-alone`.
-- **Aux mgt:** the agent's management station (SSID, AUX/LITE, IP), or "no lf-auxmgt agent".
-- **Dials:** the `connect_mgr` set on it, if any (only known when the agent runs there).
-- **Status:** Online, Unreachable (no route from the UI host), Offline (the manager lists it but it is gone),
-  or what a task is doing on it right now. **View log** shows every step.
+Each card shows its name, type (`Both`, `Manager`, `Resource`), ID and realm, a status (Online, Unreachable,
+Offline, or what a task is doing on it now; click the status for its log), its IP, and the agent's Wi-Fi station
+(SSID, AUX/LITE) or "No lf-auxmgt agent".
 
-Filters: **All**, **Managers**, **Resources**, **Not joined**, **With lf-auxmgt**, a **realm** picker,
-a search box, and a switch to show **Offline** LANforges.
+At the top: **Allowed / All** (Allowed = the LANforges picked in **Settings → Allowed LANforges**: tick them from the scan, or add an IP or hostname by hand for one the scan can't see), **All · Not clustered · With agent · Problems**,
+an **Offline** switch, and search in the title bar (name, IP, SSID, `realm 62`).
 
-**Click cards to select them**, then use the bar at the bottom:
+**Two ways to act:**
+- **⋯ on a card:** Move to network, Boot network, Cluster, Set type, the agent (Install, Start, Restart, Stop,
+  Uninstall), Show last log, Open its web API.
+- **Select cards** (click them, or **Select all** on a group), then the bar at the bottom: **Cluster**,
+  **Move to network**, **More ▾** (Set type, agent actions).
 
 | Action | What happens |
 |---|---|
-| **Cluster…** | Pick a manager (its realm is used). Every selected LANforge becomes a **resource** of it: `mode resource`, the manager's **realm**, and a resource **ID** (its own if free, else the lowest free one; you can change it). With **Dial the manager** ticked (default) it also gets `connect_mgr = <manager IP>`. |
-| **Set type…** | `Both`, `Resource` or `Manager`, with a **realm**, a resource **ID** per box, and for a resource an optional **manager IP** (`connect_mgr`). |
-| **Network** + **Move** | Move the Aux mgt station to a saved network (needs a ready agent). The radio is chosen per LANforge. |
-| **Install lf-auxmgt** | For selected LANforges without the agent. Optionally on another management network than Candela-Office. |
+| **Cluster** | Pick a manager (its realm is used). Each LANforge becomes a **resource** of it: `mode resource`, the manager's **realm**, and a resource **ID** (its own if free, else the lowest free one). **Advanced** shows the IDs and **Dial the manager** (`connect_mgr = <manager IP>`, on by default). |
+| **Set type** | `Both`, `Resource` or `Manager`, with a **realm**. **Advanced**: a resource **ID** per box and, for a resource, a **manager IP** to dial. |
+| **Move to network** | Move the Aux mgt station to a saved network (needs a ready agent). The best radio is picked; **Advanced** lets you choose. |
+| **Boot network** | The network the agent uses at boot, and its fallback. |
+| **Agent** | Install (optionally on a saved network), Start, Restart, Stop, Uninstall. |
 
-**Cluster** and **Set type** log in to each LANforge over SSH (`root` / `lanforge` by default, **Change** in the dialog)
+**Activity** (title bar) lists everything started from the page, with each LANforge's progress; click a row for its log.
+
+**Cluster** and **Set type** log in to each LANforge over SSH (`root` / `lanforge` by default; change it in **Settings**, kept in your browser)
 and run lfconfig there, then LANforge restarts on that box (see *How it works*). They refuse:
 - a manager that still has LANforges joined to it (move those first);
 - realm 255 as a cluster (it never clusters), and two managers in one realm;
@@ -160,10 +162,11 @@ Broadcasts don't cross routers, so for LANforges elsewhere open **Settings**:
 - **Managers on other networks:** read directly over HTTP (port 8080) on every scan.
 - **Extra subnets to scan** (for example `192.168.60.0/24`, at most `/20`): the discovery packet is sent to every address in them. Direct packets cross routers.
 
-**Allowed LANforges** (Settings): when this list has entries, only those IPs can be clustered, changed, moved or installed on from the page.
-A LANforge counts as allowed if any of its addresses (eth0 or station IP) is in the list.
-Every other LANforge is shown but can't be selected, and the UI server refuses requests for them too. Empty means all of them.
-Useful on a shared network, for example only `192.168.204.24`.
+**Allowed LANforges** (Settings): only these can be clustered, changed, moved or installed on from the page.
+Tick them in the list of scanned LANforges (stored by hostname, so a new DHCP address doesn't matter), or add an IP or
+hostname by hand for one the scan can't see. A LANforge counts as allowed if its hostname or any of its addresses is in the list.
+Every other LANforge is shown as **View only**: it can't be selected, its **⋯** menu has no actions, and the UI server
+refuses requests for it too. **Empty means none**: until you pick some, every LANforge is view only.
 
 These lists are saved on the UI server, so everyone using the page sees them.
 
@@ -206,7 +209,7 @@ if the manager's copy of the management station has lost Aux mgt it sends it aga
 
 **Default and fallback network.** After a confirmed Move to network, the network moved to becomes the default
 network in `/etc/lf-auxmgt.conf` and the previous default becomes the fallback. Both can also be set by hand from the
-card (**Boot net → Edit**) or with `./setup.sh agent --ssid ...`.
+card (**⋯ → Boot network**) or with `./setup.sh agent --ssid ...`.
 
 ### Keeping the manager's copy in step
 

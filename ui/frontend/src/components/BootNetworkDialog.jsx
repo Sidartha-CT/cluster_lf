@@ -74,10 +74,8 @@ export default function BootNetworkDialog({ box, duts, onClose, onSaved }) {
         </Typography>
       </DialogTitle>
       <DialogContent dividers>
-        <Typography variant="body2" sx={{ mb: 2 }}>
-          At boot the agent puts its Aux mgt station on the default network, and on the fallback if that one
-          does not connect. A successful <b>Move</b> makes the moved-to network the default. Saving here does not
-          move the station now.
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          Used at the next boot (the fallback if it does not connect). It does not move the station now.
         </Typography>
         <ToggleButtonGroup exclusive size="small" color="primary" value={source} onChange={(_, v) => v && setSource(v)} sx={{ mb: 2 }}>
           <ToggleButton value="saved" disabled={!duts.length} sx={{ textTransform: 'none' }}>Saved network</ToggleButton>

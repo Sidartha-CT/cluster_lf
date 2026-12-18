@@ -163,10 +163,9 @@ def read_settings():
 
 
 def is_allowed(ip, settings=None):
-    """The allow-list in Settings: when it has entries, only those LANforges (by IP or by
-    hostname) can be installed on, moved or changed from the page. Empty = every one can be."""
-    allowed = (settings or read_settings())["allowed"]
-    return not allowed or ip in allowed
+    """The allow-list in Settings: only those LANforges (by IP or by hostname) can be
+    installed on, moved or changed from the page. Empty = none can be."""
+    return ip in (settings or read_settings())["allowed"]
 
 
 def box_allowed(box, settings):
@@ -174,7 +173,7 @@ def box_allowed(box, settings):
     DHCP address, so a hostname entry keeps it allowed."""
     allowed = settings["allowed"]
     if not allowed:
-        return True
+        return False            # nothing picked in Settings: every LANforge is view only
     names = {a.lower() for a in allowed}
     return any(ip in allowed for ip in box["ips"] or [box["ip"]]) or \
         bool(box.get("hostname") and box["hostname"].lower() in names)

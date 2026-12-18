@@ -31,7 +31,7 @@ export function taskFor(box, tasks) {
   let best = null
   for (const task of tasks) {
     const t = task.targets.find((x) => x.key === box.key)
-    if (t && (!best || task.created > best.created)) best = { ...t, kind: task.kind, title: task.title, created: task.created }
+    if (t && (!best || task.created > best.created)) best = { ...t, taskId: task.id, kind: task.kind, title: task.title, created: task.created }
   }
   if (!best) return null
   const active = best.state === 'queued' || best.state === 'running'

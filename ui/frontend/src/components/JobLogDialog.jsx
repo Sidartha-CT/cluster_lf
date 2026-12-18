@@ -31,7 +31,7 @@ export default function JobLogDialog({ title, steps, showDetailsToggle, onClose 
         {showDetailsToggle && (
           <FormControlLabel
             control={<Switch size="small" checked={details} onChange={(e) => setDetails(e.target.checked)} />}
-            label="Show create_station.py output"
+            label="Show details"
             sx={{ mr: 'auto', ml: 1 }}
           />
         )}
