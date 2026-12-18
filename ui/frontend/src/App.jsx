@@ -16,7 +16,7 @@ import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
 
 import {
-  getJob, getSettings, getTask, listDuts, listTasks, scanNetwork, startCluster, startInstall, startMode, startSwitch,
+  agentControl, getJob, getSettings, getTask, listDuts, listTasks, scanNetwork, startCluster, startInstall, startMode, startSwitch,
 } from './lib/api.js'
 import { bandLabel } from './lib/radioChoice.js'
 import { canMove, cardState, jobFor, realmColor, taskFor } from './lib/status.js'
@@ -24,6 +24,8 @@ import { INK, LINE, MUTED, PAGE_BG } from './lib/ui.js'
 import ClusterDialog from './components/ClusterDialog.jsx'
 import DutDialog from './components/DutDialog.jsx'
 import InstallDialog from './components/InstallDialog.jsx'
+import AgentDialog from './components/AgentDialog.jsx'
+import BootNetworkDialog from './components/BootNetworkDialog.jsx'
 import JobLogDialog from './components/JobLogDialog.jsx'
 import LanforgeCard from './components/LanforgeCard.jsx'
 import ModeDialog from './components/ModeDialog.jsx'
@@ -83,6 +85,7 @@ export default function App() {
   const [dialogError, setDialogError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [logKey, setLogKey] = useState(null)
+  const [networkKey, setNetworkKey] = useState(null)
 
   // ------------------------------------------------------------ data
   const runScan = useCallback(async ({ refresh = false } = {}) => {
@@ -329,7 +332,8 @@ export default function App() {
               <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(275px, 1fr))', gap: 1.75, mb: 3 }}>
                 {shown.map((b) => (
                   <LanforgeCard key={b.key} box={b} byIp={byIp} state={stateOf(b)} selected={selected.has(b.key)}
-                    onToggle={toggle} hasLog={!!logOf(b)} onShowLog={(x) => setLogKey(x.key)} />
+                    onToggle={toggle} hasLog={!!logOf(b)} onShowLog={(x) => setLogKey(x.key)}
+                    onEditNetwork={(x) => setNetworkKey(x.key)} />
                 ))}
               </Box>
             ) : (
@@ -381,6 +385,9 @@ export default function App() {
           {installRows.length > 0 && (
             <Button variant="outlined" color="secondary" onClick={() => open('install')}>Install lf-auxmgt ({installRows.length})</Button>
           )}
+          <Tooltip title="Start, stop, restart or uninstall the lf-auxmgt agent">
+            <Button variant="outlined" color="secondary" onClick={() => open('agent')}>lf-auxmgt…</Button>
+          </Tooltip>
           <Button onClick={() => setSelected(new Set())}>Clear</Button>
         </Paper>
       )}
@@ -391,6 +398,10 @@ export default function App() {
         onCancel={() => setDialog(null)} onConfirm={(body) => runTask(startMode, body)} />
       <InstallDialog open={dialog === 'install'} boxes={installRows} duts={duts} capability={settings?.install} busy={busy}
         error={dialogError} onCancel={() => setDialog(null)} onConfirm={(body) => runTask(startInstall, body)} />
+      <BootNetworkDialog box={networkKey ? byKey[networkKey] : null} duts={duts} onClose={() => setNetworkKey(null)}
+        onSaved={() => { setNetworkKey(null); runScan({ refresh: true }) }} />
+      <AgentDialog open={dialog === 'agent'} boxes={sel} capability={settings?.install} busy={busy}
+        error={dialogError} onCancel={() => setDialog(null)} onConfirm={(body) => runTask(agentControl, body)} />
       <SwitchDialog open={dialog === 'switch'} dut={dut} resources={moveRows} busy={busy}
         onCancel={() => setDialog(null)} onConfirm={confirmSwitch} />
       <DutDialog open={dutOpen} duts={duts} onClose={() => setDutOpen(false)}

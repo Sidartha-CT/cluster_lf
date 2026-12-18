@@ -31,9 +31,8 @@ Everything is also written to `/var/log/cluster_lf-setup.log`.
 cluster_lf/
 ├── setup.sh                 the only script to run
 ├── agent/                   the agent and its systemd unit
-├── lf-scripts/              copied into the resource's lanforge-scripts by ./setup.sh agent
-│   ├── create_station.py      -> lanforge-scripts/py-scripts/create_station.py
-│   └── station_profile.py     -> lanforge-scripts/py-json/station_profile.py
+├── lf-scripts/              create_station.py / station_profile.py with Aux mgt options, for
+│                            command-line use in lanforge-scripts (the agent does not need them)
 └── ui/                      the web page (backend + built frontend) and its systemd unit
 ```
 
@@ -59,15 +58,14 @@ The management network defaults to Candela-Office (WPA2, with its password built
 
 Anything missing is logged as `[MISSING]`.
 
-- **Running as root**, with `python3`, the python `requests` module, systemd and the `lanforge` user
-- **This repo is complete:** `lf-scripts/` and `agent/` files
+- **Running as root**, with `python3` 3.7 or newer (standard library only), systemd and the `lanforge` user
+- **This repo is complete:** `agent/` files
 - **LANforge:**
   - `/home/lanforge/serverctl.bash`
   - `config.values`
   - a `LANforgeGUI_*` folder (for the 8080 JSON API)
   - Wi-Fi radios
   - `ss`
-- **`lanforge-scripts`:** `/home/lanforge/lanforge-scripts`, or else `git` plus access to GitHub to clone it
 - **Your values:**
   - security is wpa2, wpa3, wpa or open
   - a Wi-Fi password for a secured network (Candela-Office's is the default)
@@ -75,13 +73,8 @@ Anything missing is logged as `[MISSING]`.
 
 ### What it does after all checks pass
 
-1. If `/home/lanforge/lanforge-scripts` is missing, clones `https://github.com/greearb/lanforge-scripts.git` there.
-2. Copies `lf-scripts/create_station.py` to `lanforge-scripts/py-scripts/` and `lf-scripts/station_profile.py`
-   to `lanforge-scripts/py-json/`.
-   - The originals are saved once, as `<file>.orig-cluster_lf`.
-   - It then checks that `create_station.py` runs. If it doesn't, it puts the originals back and stops.
-3. Installs the agent to `/opt/lf-auxmgt` and writes `/etc/lf-auxmgt.conf` (mode 600).
-4. Enables and starts the `lf-auxmgt` service, and checks that it stays running. From then on it runs on every boot.
+1. Installs the agent to `/opt/lf-auxmgt` and writes `/etc/lf-auxmgt.conf` (mode 600).
+2. Enables and starts the `lf-auxmgt` service, and checks that it stays running. From then on it runs on every boot.
 
 The agent's first pass takes one to three minutes. Follow it with `journalctl -u lf-auxmgt -f`, or `./setup.sh status`.
 Its card on the page then shows the Aux mgt station. To unplug eth0, cluster the box with **Dial the manager** ticked first (see *Running without eth0*).
@@ -93,7 +86,6 @@ Its card on the page then shows the Aux mgt station. To unplug eth0, cluster the
 | `--password P` | Candela-Office's password; saved in `/etc/lf-auxmgt.conf` (root only) |
 | `--ssid S` / `--security wpa2\|wpa3\|wpa\|open` | `Candela-Office` / `wpa2` |
 | `--radio NAME` | `auto`: try the box's usable radios, best first, until one connects |
-| `--lanforge-scripts DIR` | `/home/lanforge/lanforge-scripts` |
 | `--port N` | `8095`; the UI expects 8095 |
 | `--force` | start from the defaults instead of the existing `/etc/lf-auxmgt.conf` |
 
@@ -185,8 +177,7 @@ To update: `git pull && ./setup.sh ui`.
 
 ```bash
 ./setup.sh status                       # services installed/enabled/running, and the agent's state and station
-./setup.sh remove agent                 # also restores the original lanforge-scripts files
-./setup.sh remove agent --keep-scripts  # leaves lf-scripts' copies in lanforge-scripts
+./setup.sh remove agent                 # also restores lanforge-scripts files patched by agents before 0.6.1
 ./setup.sh remove ui                    # keeps the saved networks
 ./setup.sh remove ui --purge            # also deletes the saved networks
 ```
@@ -198,19 +189,24 @@ To update: `git pull && ./setup.sh ui`.
 ### Agent, at every boot
 
 1. Waits for LANforge (port 4001), and starts it with `serverctl.bash` if needed.
-2. Waits for the JSON API (port 8080), and starts the GUI headless if nothing answers.
+2. Waits for the JSON API (port 8080), and starts the GUI headless if nothing answers. It never starts a
+   second GUI, and stops with a clear error if another program (e.g. Jenkins) holds port 8080.
 3. Finishes a network switch that a reboot interrupted (see below).
 4. Keeps the existing Aux mgt station if it has an IP. Otherwise:
-   - a station that is already up with an IP on the last or the default network (also one set up by hand) gets Aux mgt + Aux mgt lite;
-   - else it creates a station with Aux mgt + Aux mgt lite, first on the last network it was moved to from the UI, then on the default network.
-     A radio that already has an up station on another network is skipped, and each try gives up after 4 minutes (`station_timeout`).
+   - a station that is already up with an IP on the default or the fallback network (also one set up by hand) gets Aux mgt + Aux mgt lite;
+   - else it creates a station with Aux mgt + Aux mgt lite itself, through the LANforge JSON API (`add_sta`, `set_port`:
+     DHCP, Aux mgt + lite, admin up), first on the default network, then on the fallback network.
+     Radio `auto` tries 5 GHz radios first, then 2.4, then 6 GHz (WPA3 only); a radio that already has an up station on
+     another network is skipped, and each try gives up after 90 seconds without an IP (`ip_timeout`).
 5. If lfconfig's `connect_mgr` is set and eth0 has no link, routes the manager out of the Aux mgt station (see *Running without eth0*).
 
 It retries every 60 seconds until all of this succeeds. After that it checks every minute:
 if the manager's copy of the management station has lost Aux mgt it sends it again, and if no station has Aux mgt
 (or the management station has no IP for 5 minutes) it runs these steps again.
 
-`./setup.sh agent --ssid ...` also forgets a different network saved by an earlier Move to network, so the new one is tried first.
+**Default and fallback network.** After a confirmed Move to network, the network moved to becomes the default
+network in `/etc/lf-auxmgt.conf` and the previous default becomes the fallback. Both can also be set by hand from the
+card (**Boot net → Edit**) or with `./setup.sh agent --ssid ...`.
 
 ### Keeping the manager's copy in step
 

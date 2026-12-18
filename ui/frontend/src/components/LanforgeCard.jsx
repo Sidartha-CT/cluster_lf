@@ -31,12 +31,14 @@ const Tag = ({ label, filled }) => (
 )
 
 /** One LANforge system. Click anywhere on it to select it. */
-export default function LanforgeCard({ box, byIp, state, selected, onToggle, onShowLog, hasLog }) {
+export default function LanforgeCard({ box, byIp, state, selected, onToggle, onShowLog, hasLog, onEditNetwork }) {
   const color = realmColor(box.realm)
   const cluster = clusterLine(box, byIp)
   const m = box.agent?.mgmt_station
   const isMgr = box.kind === 'manager'
   const otherIps = (box.ips || []).filter((ip) => ip !== box.ip)
+  const boot = box.agent?.config?.default_station
+  const fallback = box.agent?.config?.fallback_station
 
   return (
     <Paper
@@ -109,6 +111,18 @@ export default function LanforgeCard({ box, byIp, state, selected, onToggle, onS
               <span style={{ color: m.ip ? MUTED : '#D32F2F' }}> · {m.ip || 'no IP'}</span></>
               : <span style={{ color: '#ED6C02' }}>no Aux mgt station yet</span>}
         </Row>
+        {box.agent && (
+          <Row label="Boot net" title={`At boot: ${boot?.ssid || '?'}${fallback ? `, then ${fallback.ssid}` : ''}`}>
+            {boot?.ssid || '—'}
+            {fallback && <span style={{ color: FAINT }}> · fallback {fallback.ssid}</span>}
+            {box.allowed && onEditNetwork && (
+              <Button size="small" onClick={(e) => { e.stopPropagation(); onEditNetwork(box) }}
+                sx={{ minWidth: 0, px: 0.5, py: 0, ml: 0.5, fontSize: 11.5, lineHeight: 1.2, verticalAlign: 'baseline' }}>
+                Edit
+              </Button>
+            )}
+          </Row>
+        )}
         {box.connect_mgr && <Row label="Dials">{box.connect_mgr} <span style={{ color: FAINT }}>(connect_mgr)</span></Row>}
       </Box>
 

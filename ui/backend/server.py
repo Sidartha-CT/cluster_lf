@@ -16,6 +16,9 @@ cluster_lf UI backend: serves the built frontend and a small JSON API.
   POST   /api/cluster            {manager: key, targets: [key], ids: {key: id}, connect_mgr, user, password}
   POST   /api/mode               {targets: [key], mode, realm, ids: {key: id}, connect_mgr, user, password}
   POST   /api/install            {targets: [key], user, password, network}
+  POST   /api/agent              {targets: [key], action: start|stop|restart|uninstall, user, password}
+  POST   /api/agent-network      {key, network (saved name) | ssid, password, security; radio, keep_fallback}
+                                 -> set the network the agent uses at boot
   GET    /api/tasks[?id=<id>]    cluster / type / install tasks run from this server, with their logs
 
 Cluster, Set type and Install log in to the LANforges over SSH: realm, resource ID, setup
@@ -99,8 +102,15 @@ def read_duts():
 def write_duts(duts):
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp = DUTS_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(duts, f, indent=2)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(duts, f, indent=2)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     os.chmod(tmp, 0o600)
     os.replace(tmp, DUTS_FILE)
 
@@ -153,10 +163,21 @@ def read_settings():
 
 
 def is_allowed(ip, settings=None):
-    """The allow-list in Settings: when it has entries, only those IPs can be installed on,
-    moved or changed from the page. Empty = every LANforge can be."""
+    """The allow-list in Settings: when it has entries, only those LANforges (by IP or by
+    hostname) can be installed on, moved or changed from the page. Empty = every one can be."""
     allowed = (settings or read_settings())["allowed"]
     return not allowed or ip in allowed
+
+
+def box_allowed(box, settings):
+    """By any of the box's IPs, or by hostname: without eth0 a box only has its station's
+    DHCP address, so a hostname entry keeps it allowed."""
+    allowed = settings["allowed"]
+    if not allowed:
+        return True
+    names = {a.lower() for a in allowed}
+    return any(ip in allowed for ip in box["ips"] or [box["ip"]]) or \
+        bool(box.get("hostname") and box["hostname"].lower() in names)
 
 
 def write_settings(settings):
@@ -172,7 +193,7 @@ def clean_settings(body):
     for ip in body.get("allowed") or []:
         ip = str(ip).strip()
         if not HOST_RE.match(ip):
-            raise ValueError("'{}' is not an IP address".format(ip))
+            raise ValueError("'{}' is not an IP address or hostname".format(ip))
         if ip not in allowed:
             allowed.append(ip)
     for ip in body.get("managers") or []:
@@ -374,8 +395,11 @@ def manager_box(ip, reply, resources):
     if resources is None:
         return box
     # 'both' mode: the manager's own resource, on its IP (or on lo when mgt_dev is lo)
+    # (asked on an Aux mgt station's IP, its ctrl-ip is still eth0's: the hostname tells)
     own = next((e for e, i in resources.items() if i.get("ctrl-ip") == ip), None) or \
-        next((e for e, i in resources.items() if str(i.get("ctrl-ip") or "").startswith("127.")), None)
+        next((e for e, i in resources.items() if str(i.get("ctrl-ip") or "").startswith("127.")), None) or \
+        next((e for e, i in resources.items() if reply and real_hostname(reply["hostname"])
+              and real_hostname(i.get("hostname")) == real_hostname(reply["hostname"]) and not i.get("phantom")), None)
     box["mode"] = "both" if own else "manager"
     if own:
         box["resource"] = eid_id(own)
@@ -458,6 +482,62 @@ def build_inventory(replies, extra_managers):
                 box["ips"].append(ip)
         box.update(ip=r["src"], phantom=False, joined=bool(r["flags"] & CARD_IS_MGR_CONNECTED) or box["joined"],
                    hostname=box["hostname"] or r["hostname"], version=box["version"] or r["version"])
+    return merge_duplicates(boxes)
+
+
+def real_hostname(name):
+    name = str(name or "").strip().lower()
+    return name if name and not name.startswith("localhost") else None
+
+
+def merge_duplicates(boxes):
+    """One card per LANforge. A box with an Aux mgt station answers the discovery on eth0 AND
+    on the station, and a 'both' box also as its own resource: same hostname, same realm."""
+    def absorb(keep, drop):
+        for ip in drop["ips"] or ([drop["ip"]] if drop["ip"] else []):
+            if ip not in keep["ips"]:
+                keep["ips"].append(ip)
+        for k in ("hostname", "version", "resource", "manager_ip"):
+            if keep.get(k) is None and drop.get(k) is not None:
+                keep[k] = drop[k]
+        if keep["kind"] == "manager" and drop["kind"] == "manager":
+            own = own_eid(keep)                # the box's own resource is never a member
+            keep["members"] = sorted((set(keep["members"]) | set(drop["members"])) - {own})
+            keep["used_ids"] = sorted(set(keep["used_ids"]) | set(drop["used_ids"]))
+            keep["others"] = max(keep["others"], drop["others"])
+        else:
+            keep["joined"] = bool(keep.get("joined") or drop.get("joined"))
+        keep["phantom"] = bool(keep.get("phantom") and drop.get("phantom"))
+        boxes.pop(drop["key"], None)
+
+    def first(group, *prefer):
+        # The address the box itself reports as its control IP (eth0) is listed by its twins.
+        def score(b):
+            return tuple(prefer_fn(b) for prefer_fn in prefer) + (-sum(b["ip"] in o["ips"] for o in group), b["ip"] or "")
+        return sorted(group, key=score)
+
+    managers = {}
+    for b in boxes.values():
+        if b["kind"] == "manager" and real_hostname(b["hostname"]):
+            managers.setdefault((real_hostname(b["hostname"]), b["realm"]), []).append(b)
+    for key, group in managers.items():
+        group = first(group, lambda b: not b["api"], lambda b: b["resource"] is None)
+        for drop in group[1:]:
+            absorb(group[0], drop)
+        managers[key] = group[0]
+    # a 'both' box's own resource
+    for b in list(boxes.values()):
+        m = managers.get((real_hostname(b["hostname"]), b["realm"])) if b["kind"] == "resource" else None
+        if m and m["resource"] in (None, b["resource"]):
+            absorb(m, b)
+    resources = {}
+    for b in boxes.values():
+        if b["kind"] == "resource" and real_hostname(b["hostname"]):
+            resources.setdefault((real_hostname(b["hostname"]), b["realm"], b["resource"]), []).append(b)
+    for group in resources.values():
+        group = first(group, lambda b: not re.match(r"^r:\d+\.\d+$", b["key"]), lambda b: b["phantom"])
+        for drop in group[1:]:
+            absorb(group[0], drop)
     return boxes
 
 
@@ -504,7 +584,7 @@ def scan(refresh=False):
         box.setdefault("agent", None)
         box.setdefault("reach", None)
         box.setdefault("connect_mgr", None)
-        box["allowed"] = any(is_allowed(ip, settings) for ip in box["ips"] or [box["ip"]])
+        box["allowed"] = box_allowed(box, settings)
         box["busy"] = box["key"] in busy
     with inventory_lock:
         inventory["boxes"] = boxes
@@ -659,7 +739,7 @@ def line_level(line):
 # default) and run there. A task has one target per LANforge, each with its own log.
 
 BUNDLE_FILES = ("setup.sh", "agent/lf_auxmgt_agent.py", "agent/lf-auxmgt.service",
-                "agent/lf-auxmgt.conf.example", "lf-scripts/create_station.py", "lf-scripts/station_profile.py")
+                "agent/lf-auxmgt.conf.example")
 REMOTE_DIR = "cluster_lf"                      # relative to the SSH user's home
 TASK_WORKERS = 6
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -1055,7 +1135,7 @@ def start_install(body):
         try:
             log(t, "Logging in to {}@{} ({})".format(user, t["ip"], session.method))
             session.connect()
-            log(t, "Copying setup.sh, agent/ and lf-scripts/ to ~/{}".format(REMOTE_DIR))
+            log(t, "Copying setup.sh and agent/ to ~/{}".format(REMOTE_DIR))
             session.put_files(bundle_dir(), BUNDLE_FILES, REMOTE_DIR)
             args = ["agent"]
             if network:
@@ -1076,6 +1156,96 @@ def start_install(body):
 
     return start_task("install", "Install lf-auxmgt" + (" (network {})".format(network["name"]) if network else ""),
                       targets, run_one)
+
+
+AGENT_ACTIONS = {
+    # Start: also enabled, so it runs at every boot again.
+    "start": ("Start lf-auxmgt", "systemctl enable --now lf-auxmgt"),
+    # Stop: also disabled, so a reboot does not start it again until Start.
+    "stop": ("Stop lf-auxmgt", "systemctl disable --now lf-auxmgt"),
+    "restart": ("Restart lf-auxmgt", "systemctl restart lf-auxmgt"),
+    "uninstall": ("Uninstall lf-auxmgt", None),          # setup.sh remove agent
+}
+
+
+def start_agent_control(body):
+    action = str(body.get("action") or "")
+    if action not in AGENT_ACTIONS:
+        raise ValueError("Unknown action '{}': use start, stop, restart or uninstall".format(action))
+    title, command = AGENT_ACTIONS[action]
+    user, password = credentials(body)
+    if action == "uninstall" and not bundle_dir():
+        raise ValueError("The agent files are missing next to the UI (run ./setup.sh ui again)")
+    boxes = check_targets(body.get("targets") or [])
+    targets = [new_target(b) for b in boxes]
+
+    def run_one(t):
+        session = SshSession(t["ip"], user, password)
+        sudo = "" if user == "root" else "sudo -S -p '' "
+        stdin = password + "\n" if sudo else None
+        on_line = lambda line: log(t, STAMP_RE.sub("", line), line_level(line))  # noqa: E731
+        try:
+            log(t, "Logging in to {}@{} ({})".format(user, t["ip"], session.method))
+            session.connect()
+            if action == "uninstall":
+                log(t, "Copying setup.sh to ~/{}".format(REMOTE_DIR))
+                session.put_files(bundle_dir(), BUNDLE_FILES, REMOTE_DIR)
+                log(t, "Running: setup.sh remove agent")
+                rc = session.run("cd {} && {}bash setup.sh remove agent".format(REMOTE_DIR, sudo), on_line,
+                                 stdin_text=stdin)
+                if rc != 0:
+                    raise RuntimeError("setup.sh remove agent stopped (exit {}): see the log".format(rc))
+                log(t, "Uninstalled. The stations it created and /etc/lf-auxmgt.conf are kept.")
+                return
+            script = ("systemctl cat lf-auxmgt >/dev/null 2>&1 || { echo 'lf-auxmgt is not installed on this "
+                      "LANforge (use Install)'; exit 3; }; " + command +
+                      "; rc=$?; echo \"lf-auxmgt is now $(systemctl is-active lf-auxmgt), "
+                      "$(systemctl is-enabled lf-auxmgt) at boot\"; exit $rc")
+            log(t, "Running: " + command)
+            rc = session.run("{}bash -c {}".format(sudo, shlex.quote(script)), on_line, stdin_text=stdin)
+            if rc != 0:
+                raise RuntimeError("{} failed (exit {}): see the log".format(command, rc))
+            if action in ("start", "restart"):
+                log(t, "The agent's first pass takes 1-3 minutes.")
+        finally:
+            session.close()
+
+    return start_task("agent-" + action, title, targets, run_one)
+
+
+def set_agent_network(body):
+    """Set the network an agent uses at boot (its default network). Nothing moves now."""
+    box = box_of(str(body.get("key")))
+    name = box["hostname"] or box["ip"]
+    if not box["allowed"]:
+        raise ValueError("{} is not in the allow-list (Settings)".format(name))
+    if not box.get("agent"):
+        raise ValueError("{} has no running lf-auxmgt agent".format(name))
+    if body.get("network"):
+        with duts_lock:
+            net = next((d for d in read_duts() if d["name"] == body["network"]), None)
+        if not net:
+            raise ValueError("Unknown network '{}'".format(body["network"]))
+        req = {"ssid": net["ssid"], "password": net.get("password") or "", "security": net["security"],
+               "bssid": net.get("bssid") or None, "name": net["name"]}
+    else:
+        req = {k: body.get(k) for k in ("ssid", "password", "security")}
+        req["name"] = req["ssid"]
+    req["radio"] = body.get("radio") or "auto"
+    req["keep_fallback"] = bool(body.get("keep_fallback", True))
+    try:
+        r = requests.post("http://{}:{}/api/default".format(box["ip"], AGENT_PORT), json=req, timeout=8)
+        payload = r.json()
+    except (requests.RequestException, ValueError) as e:
+        raise ValueError("{}: the agent did not answer ({})".format(name, e.__class__.__name__))
+    if r.status_code == 404:
+        raise ValueError("{}: its agent is too old for this (needs lf-auxmgt 0.6.2+: Install again)".format(name))
+    if r.status_code != 200:
+        raise ValueError("{}: {}".format(name, payload.get("error") or "HTTP {}".format(r.status_code)))
+    with inventory_lock:                        # show it on the card right away
+        if box.get("agent"):
+            box["agent"]["config"] = payload.get("config")
+    return payload
 
 
 # ------------------------------------------------------------------ move to network (agent)
@@ -1108,6 +1278,12 @@ def start_switch(dut, targets):
 
 def public_task(task):
     return json.loads(json.dumps(task))
+
+
+def save_error(e):
+    if e.errno == 28:
+        return "Could not save: the UI server's disk is full ({}). Free some space there and try again.".format(DATA_DIR)
+    return "Could not save in {}: {}".format(DATA_DIR, e.strerror or e)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1164,6 +1340,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # -------------------------------------------------- POST / DELETE
     def do_POST(self):
+        try:
+            return self._post()
+        except OSError as e:
+            return self.send_json(507 if e.errno == 28 else 500, {"error": save_error(e)})
+
+    def do_DELETE(self):
+        try:
+            return self._delete()
+        except OSError as e:
+            return self.send_json(507 if e.errno == 28 else 500, {"error": save_error(e)})
+
+    def _post(self):
         path = urlparse(self.path).path
         try:
             body = self.read_body()
@@ -1196,10 +1384,17 @@ class Handler(BaseHTTPRequestHandler):
                 scan_cache["time"] = 0             # rescan with the new subnets
             return self.send_json(200, dict(settings, install=install_capability()))
 
-        starters = {"/api/cluster": start_cluster, "/api/mode": start_mode, "/api/install": start_install}
+        starters = {"/api/cluster": start_cluster, "/api/mode": start_mode, "/api/install": start_install,
+                    "/api/agent": start_agent_control}
         if path in starters:
             try:
                 return self.send_json(202, public_task(starters[path](body)))
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+
+        if path == "/api/agent-network":
+            try:
+                return self.send_json(200, set_agent_network(body))
             except ValueError as e:
                 return self.send_json(400, {"error": str(e)})
 
@@ -1215,7 +1410,7 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.send_json(404, {"error": "not found"})
 
-    def do_DELETE(self):
+    def _delete(self):
         path = urlparse(self.path).path
         if path.startswith("/api/duts/"):
             name = unquote(path[len("/api/duts/"):])

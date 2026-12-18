@@ -11,9 +11,15 @@ export const TYPE_HELP = {
 export const typeLabel = (box) => TYPE_LABEL[box.mode] || (box.kind === 'manager' ? 'Manager' : 'Resource')
 
 const RECENT_SECONDS = 15 * 60
-const TASK_RUNNING = { cluster: 'Clustering', mode: 'Changing type', install: 'Installing lf-auxmgt' }
-const TASK_DONE = { cluster: 'Clustered', mode: 'Type changed', install: 'lf-auxmgt installed' }
-const TASK_FAILED = { cluster: 'Cluster failed', mode: 'Type change failed', install: 'Install failed' }
+const TASK_RUNNING = { cluster: 'Clustering', mode: 'Changing type', install: 'Installing lf-auxmgt',
+  'agent-start': 'Starting lf-auxmgt', 'agent-stop': 'Stopping lf-auxmgt', 'agent-restart': 'Restarting lf-auxmgt',
+  'agent-uninstall': 'Uninstalling lf-auxmgt' }
+const TASK_DONE = { cluster: 'Clustered', mode: 'Type changed', install: 'lf-auxmgt installed',
+  'agent-start': 'lf-auxmgt started', 'agent-stop': 'lf-auxmgt stopped', 'agent-restart': 'lf-auxmgt restarted',
+  'agent-uninstall': 'lf-auxmgt uninstalled' }
+const TASK_FAILED = { cluster: 'Cluster failed', mode: 'Type change failed', install: 'Install failed',
+  'agent-start': 'Start failed', 'agent-stop': 'Stop failed', 'agent-restart': 'Restart failed',
+  'agent-uninstall': 'Uninstall failed' }
 
 /** Distinct colours for realms, so LANforges of one cluster read as a group. */
 const REALM_COLORS = ['#1565C0', '#2E7D32', '#6A1B9A', '#C62828', '#EF6C00', '#00838F', '#AD1457', '#4E342E',

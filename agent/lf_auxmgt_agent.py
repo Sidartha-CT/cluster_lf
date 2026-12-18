@@ -8,14 +8,21 @@ At every boot (and service restart) it:
      whichever is missing;
   2. makes sure there is a management station: if a station with Aux mgt is
      already up with an IP it is kept, otherwise the default station
-     (Candela-Office for now) is created with Aux mgt + Aux mgt lite, using
-     lanforge-scripts' create_station.py on localhost.
+     is created with Aux mgt + Aux mgt lite, straight through the LANforge JSON
+     API (add_sta + set_port), through the manager first while linked to one.
+
+The agent needs only Python 3.7+ and its standard library: no lanforge-scripts,
+no requests, pandas or numpy, so it runs on any LANforge.
 
 It also serves a small HTTP API (default port 8095) that the lf-auxmgt UI uses:
   GET  /api/status   this LANforge: lfconfig values (read only), stations, radios, job
   GET  /api/job      the current or last job and its log
   POST /api/switch   move the management station to a DUT network
   POST /api/reapply  run the boot sequence again
+  POST /api/default  set the network used at boot {ssid, password, security, radio, bssid}
+
+After a confirmed move the new network becomes the default network (used at boot) and the
+previous default is kept as the fallback network, tried when the default does not connect.
 
 The switch runs entirely on this box (not from the UI or the manager), because
 the box may reach the manager only through the management station it is
@@ -30,22 +37,21 @@ has no link, so the box can reach its manager without eth0.
 import argparse
 import glob
 import ipaddress
+import http.client
 import json
 import logging
 import os
 import re
-import shlex
 import socket
 import subprocess
-import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import requests
-
-VERSION = "0.6.0"
+VERSION = "0.6.2"
 SERVICE_NAME = "lf-auxmgt"
 
 LF_HOME = "/home/lanforge"
@@ -57,11 +63,15 @@ LF_CLI_PORT = 4001
 AUX_MGT_FLAG = 1 << 47        # current_flags IF_AUX_MGT
 AUX_MGT_LITE_FLAG = 1 << 59   # current_flags IF_AUX_MGT_LITE
 IF_DOWN_FLAG = 0x1            # current_flags if_down
+USE_DHCP_FLAG = 0x80000000    # current_flags use_dhcp
 INTEREST_AUX_MGT = 1 << 29    # covers BOTH aux flags: always send them together
 INTEREST_IFDOWN = 1 << 23
+INTEREST_DHCP = 0x4000
 # add_sta flags (lanforge-scripts py-json/LANforge/add_sta.py)
 ADD_STA_SECURITY = {"wpa": 0x10, "wpa2": 0x400, "wpa3": 0x10000000000, "open": 0}
 ADD_STA_SECURITY_MASK = 0x10 | 0x400 | 0x10000000000
+ADD_STA_80211U = 0x20000            # 802.11u interworking: off, as create_station.py does
+ADD_STA_CREATE_ADMIN_DOWN = 0x1000000000
 # Station names the agent uses (sta0000 / sta0100); others on the box are never touched.
 AGENT_STATIONS = tuple("sta{:04d}".format(i) for i in (0, 100))
 
@@ -80,11 +90,10 @@ DEFAULT_CONFIG = {
     "confirm_timeout": 600,
     # A switch waiting for its manager is saved here, so a reboot or restart resumes it.
     "state_dir": "/var/lib/lf-auxmgt",
-    # This LANforge's lanforge-scripts, with cluster_lf's create_station.py and
-    # station_profile.py copied in by setup.sh.
-    "scripts_dir": "/home/lanforge/lanforge-scripts",
+    # How long a new station may take to get an IP before the next radio is tried.
+    "ip_timeout": 90,
     "default_station": {
-        "radio": "auto",      # "auto": create_station.py tries this box's radios until one connects
+        "radio": "auto",      # "auto": the agent tries this box's radios until one connects
         "ssid": "Candela-Office",
         "password": "RiseAnvil%31",
         "security": "wpa2",
@@ -137,19 +146,111 @@ def run(cmd, timeout=120, **kwargs):
     return proc.returncode, proc.stdout
 
 
-def api_get(path, timeout=5):
+class HttpError(Exception):
+    pass
+
+
+# Anything a LANforge HTTP call can fail with (URLError and timeouts are OSErrors).
+HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException, HttpError)
+
+# No proxy: every LANforge is on the local network.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_call(url, data=None, timeout=5):
+    """GET, or POST `data` as JSON. Returns (HTTP status, body text)."""
+    body = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url, data=body, method="GET" if data is None else "POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
-        r = requests.get(LF_API + path, timeout=timeout)
-        if r.status_code != 200:
-            return None
-        return r.json()
-    except (requests.RequestException, ValueError):
+        with _opener.open(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+
+
+def http_get_json(url, timeout=5):
+    try:
+        status, body = http_call(url, timeout=timeout)
+        return json.loads(body) if status == 200 else None
+    except HTTP_ERRORS:
         return None
 
 
+def api_get(path, timeout=5):
+    return http_get_json(LF_API + path, timeout)
+
+
 def api_cli(command, data, timeout=10):
-    r = requests.post("{}/cli-json/{}".format(LF_API, command), json=data, timeout=timeout)
-    r.raise_for_status()
+    status, body = http_call("{}/cli-json/{}".format(LF_API, command), data, timeout)
+    if status >= 300:
+        raise HttpError("{} {}: HTTP {} {}".format(command, data.get("port") or data.get("sta_name") or "",
+                                                   status, body[:200]))
+
+
+# --------------------------------------------------------------------------- radios
+# Bands per radio, as lanforge-scripts' create_station.py --radio auto (and the
+# Manager WebUI's radioBands.js) work them out.
+EXACT_MODE_BANDS = {
+    "802.11abgn": {2.4, 5}, "802.11abgn-ac": {2.4, 5}, "802.11an-ac": {5}, "802.11bgn-ac": {2.4},
+    "802.11bgn-be": {2.4}, "802.11an-be": {5}, "802.11a-be": {6},
+}
+TRI_BAND_DRIVER_HINTS = ("ax210", "be200", "mt7916", "mt7921", "mt7922", "mt7925", "mt7996")
+
+
+def radio_bands(info):
+    """Bands (2.4, 5, 6 GHz) a station on this radio can use; empty if unknown. A sub-phy of
+    a multi-band chip (it has a parent dev) is fixed to the band it is tuned to."""
+    if str(info.get("parent dev") or "").strip():
+        try:
+            freq = float(info.get("frequency") or 0)
+        except (TypeError, ValueError):
+            freq = 0
+        if 2400 <= freq < 2500:
+            return {2.4}
+        if 4900 <= freq < 5925:
+            return {5}
+        if 5925 <= freq <= 7125:
+            return {6}
+    mode = str(info.get("capabilities") or "").lower().strip()
+    driver = str(info.get("driver") or "").lower()
+    tri_band = not re.search(r"\bmtk?7990", driver) and any(h in driver for h in TRI_BAND_DRIVER_HINTS)
+    if not mode:
+        return set()
+    if mode in EXACT_MODE_BANDS:
+        return set(EXACT_MODE_BANDS[mode])
+    if "6e" in mode or "6ghz" in mode:
+        return {2.4, 5, 6}
+    if mode in ("802.11abgn-acax", "802.11abgn-ax", "802.11abgn-be"):
+        return {2.4, 5, 6} if tri_band else {2.4, 5}
+    if tri_band and ("ax" in mode or "be" in mode):
+        return {2.4, 5, 6}
+    return set()
+
+
+def free_station_slots(info):
+    """Free station slots on a radio; None if unknown (max_sta 0), very large if unlimited."""
+    try:
+        max_sta = int(info.get("max_sta"))
+    except (TypeError, ValueError):
+        return None
+    if max_sta == 0:
+        return None
+    if max_sta < 0:
+        return 1 << 20
+    try:
+        used = int(info.get("stations_up") or 0) + int(info.get("stations_down") or 0)
+    except (TypeError, ValueError):
+        used = 0
+    return max_sta - used
+
+
+def security_flags(security):
+    """add_sta flags for "wpa2", "wpa3", "open", or a list like "wpa2,wpa3"."""
+    flags = 0
+    for part in str(security or "open").lower().replace(" ", "").split(","):
+        flags |= ADD_STA_SECURITY.get(part, 0)
+    return flags
 
 
 def entries(response, list_key, single_key):
@@ -212,6 +313,7 @@ class Agent:
         self.config = config
         self.config_path = config_path        # /etc/lf-auxmgt.conf
         self.lock = threading.Lock()          # one job (boot or switch) at a time
+        self.config_lock = threading.Lock()   # writes to /etc/lf-auxmgt.conf
         self.boot = {"state": "starting", "phase": "", "message": "", "updated": time.time()}
         self.job = None
         self.resource = None                  # this box's resource ID once LANforge is up
@@ -267,6 +369,36 @@ class Agent:
         subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
+    @staticmethod
+    def gui_running():
+        """A LANforge GUI (lfclient) is already running on this box."""
+        try:
+            return subprocess.run(["pgrep", "-f", "lfclient"], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    def foreign_api_port(port=8080):
+        """Who holds `port` when it is not the LANforge GUI ("jenkins (pid 4218)"), else None."""
+        try:
+            out = subprocess.run(["ss", "-Hltnp", "sport = :{}".format(port)], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
+        if not m:
+            return None
+        try:
+            with open("/proc/{}/cmdline".format(m.group(2)), "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmd = m.group(1)
+        if "lfclient" in cmd or "LANforge" in cmd:
+            return None
+        words = [w for w in re.split(r"[\s/]+", cmd) if w.endswith((".war", ".jar", ".py"))]
+        return "{} (pid {}{})".format(m.group(1), m.group(2), ", " + words[0] if words else "")
+
     def ensure_lanforge(self):
         self.set_boot("running", "lanforge", "waiting for btserver")
         if not wait_until(self.btserver_up, 90, what="btserver"):
@@ -275,7 +407,15 @@ class Agent:
                 raise RuntimeError("btserver did not start (port {} closed)".format(LF_CLI_PORT))
         self.set_boot("running", "lanforge", "waiting for the JSON API on 8080")
         if not wait_until(self.api_up, 60, what="api"):
-            self.start_gui()
+            other = self.foreign_api_port()
+            if other:
+                raise RuntimeError("Port 8080 is used by another program, {}: the LANforge GUI cannot serve "
+                                   "its JSON API there. Free port 8080, then restart lf-auxmgt".format(other))
+            if self.gui_running():
+                # Never a second GUI: each one takes up to a few GB of memory.
+                self.step("A LANforge GUI is already running; waiting for its JSON API")
+            else:
+                self.start_gui()
             if not wait_until(self.api_up, 300, interval=5, what="api"):
                 raise RuntimeError("The LANforge JSON API on port 8080 did not come up")
         self.resource = self.local_resource()
@@ -457,13 +597,13 @@ class Agent:
         deadline = time.time() + wait
         while True:
             try:
-                r = requests.post("http://{}:8080/cli-json/{}".format(ip, command), json=data, timeout=5)
-                if r.status_code < 300:
+                status, body = http_call("http://{}:8080/cli-json/{}".format(ip, command), data, 5)
+                if status < 300:
                     return True
-                log.warning("manager %s refused %s %s: HTTP %s", ip, command, data.get("port") or data.get("sta_name"),
-                            r.status_code)
+                log.warning("manager %s refused %s %s: HTTP %s %s", ip, command,
+                            data.get("port") or data.get("sta_name"), status, body[:200])
                 return False
-            except requests.RequestException:
+            except HTTP_ERRORS:
                 if time.time() >= deadline:
                     return False
                 time.sleep(3)
@@ -478,7 +618,7 @@ class Agent:
         if local:
             try:
                 api_cli(command, data)
-            except requests.RequestException as e:
+            except HTTP_ERRORS as e:
                 if not sent:
                     raise
                 log.debug("local %s %s after the manager: %s", command, name, e)
@@ -510,12 +650,9 @@ class Agent:
                 ok = self.manager_cli("rm_vlan", {"shelf": 1, "resource": self.resource, "port": name})
             else:
                 net = nets.get(name) or {}
-                sec = str(net.get("security") or "open").lower()
-                ok = self.manager_cli("add_sta", {
-                    "shelf": 1, "resource": self.resource, "radio": s["radio"], "sta_name": name,
-                    "ssid": s["ssid"] or net.get("ssid"), "key": net.get("password") or "[BLANK]",
-                    "mac": s.get("mac") or "xx:xx:xx:xx:*:xx", "ap": net.get("bssid") or "DEFAULT", "mode": 0,
-                    "flags": ADD_STA_SECURITY.get(sec, 0), "flags_mask": ADD_STA_SECURITY_MASK})
+                ok = self.manager_cli("add_sta", self.add_sta_data(
+                    s["radio"], name, s["ssid"] or net.get("ssid"), net.get("password"), net.get("security"),
+                    net.get("bssid"), mac=s.get("mac")))
                 flags = (IF_DOWN_FLAG if s["down"] in (True, "true") else 0) | \
                         ((AUX_MGT_FLAG | AUX_MGT_LITE_FLAG) if s["aux_mgt"] else 0)
                 ok = ok and self.manager_cli("set_port", {"shelf": 1, "resource": self.resource, "port": name,
@@ -536,11 +673,9 @@ class Agent:
         ip = self.manager_ip()
         if not ip or not manager_links():
             return {}
-        try:
-            r = requests.get("http://{}:8080/port/1/{}/list?fields=alias,port+type,ssid,port_cur_flags_h".format(
-                ip, self.resource), timeout=5)
-            data = r.json() if r.status_code == 200 else {}
-        except (requests.RequestException, ValueError):
+        data = http_get_json("http://{}:8080/port/1/{}/list?fields=alias,port+type,ssid,port_cur_flags_h".format(
+            ip, self.resource))
+        if not data:
             return {}
         out = {}
         for eid, info in entries(data, "interfaces", "interface").items():
@@ -574,7 +709,7 @@ class Agent:
 
     def free_station_id(self, avoid=()):
         """A station number for a new agent station: a name that is free here and in the
-        manager's copy, or one the agent already owns (create_station.py replaces it)."""
+        manager's copy, or one the agent already owns (create_station replaces it)."""
         local = {s["name"]: s for s in self.stations()}
         mgr = self.manager_stations()
         for i in STATION_IDS:
@@ -609,22 +744,48 @@ class Agent:
                                                  "interest": INTEREST_AUX_MGT}):
                 self.mark_unsynced(name)
 
-    def radio_order(self, preferred, ssid):
+    def auto_radios(self, security):
+        """This box's radios for a new station, best first: 5 GHz, then 2.4, then 6 (6 GHz only
+        for WPA3); then the most free station slots. Skipped: phantom radios, combined (MLO)
+        phys other radios hang off, and full radios."""
+        radios = self.radios()
+        combined = {str(r.get("parent dev") or "").strip() for r in radios.values()} - {""}
+        wpa3 = "wpa3" in str(security or "").lower()
+        order = (5, 2.4, 6)
+        ranked = []
+        for r in radios.values():
+            name = r["name"]
+            if str(r.get("phantom")).lower() == "true" or name in combined or not name.startswith("wiphy"):
+                continue
+            bands = radio_bands(r)
+            usable = bands if wpa3 else bands - {6}
+            if bands and not usable:
+                continue                    # 6 GHz only, and the network is not WPA3
+            slots = free_station_slots(r)
+            if slots is not None and slots < 1:
+                continue
+            rank = min([order.index(b) for b in usable] or [len(order)])
+            ranked.append((rank, -(slots if slots is not None else 0), name))
+        ranked.sort(key=lambda t: (t[0], t[1], len(t[2]), t[2]))
+        return [name for _, _, name in ranked]
+
+    def radio_order(self, preferred, ssid, security="open"):
         """Radios to try for a station on `ssid`. A radio with an admin-up station on another
         network is busy: it is tuned to that network's channel, so a station for `ssid` on it
-        rarely connects."""
+        rarely connects (and retuning it would drop that station)."""
         stations = self.stations()
         busy = {s["radio"] for s in stations
                 if not self.is_down(s) and s.get("ssid") not in (None, "", "[BLANK]") and s["ssid"] != ssid}
-        if not busy or (preferred != "auto" and preferred not in busy):
+        if preferred != "auto" and preferred not in busy:
             return [preferred]
-        same = [s["radio"] for s in stations if s.get("ssid") == ssid and s["radio"] not in busy]
-        names = [r["name"] for r in self.radios().values()
-                 if str(r.get("phantom")).lower() != "true" and not r["name"].endswith("c")]
-        free = sorted((n for n in names if n not in busy), key=lambda n: (not n.startswith("wiphy"), n))
-        order = list(dict.fromkeys(same + free))[:3]
-        self.step("Radio {} is busy on another network; trying {}".format(
-            ", ".join(sorted(busy)), ", ".join(order) or "nothing"), logging.WARNING)
+        candidates = self.auto_radios(security)
+        same = [s["radio"] for s in stations if s.get("ssid") == ssid and s["radio"] in candidates]
+        order = [n for n in dict.fromkeys(same + candidates) if n not in busy][:3]
+        if busy:
+            self.step("Radio {} is busy on another network; trying {}".format(
+                ", ".join(sorted(busy)), ", ".join(order) or "nothing"), logging.WARNING)
+        else:
+            self.step("Radio auto: trying {}".format(", ".join(order) or "nothing"))
         return order
 
     def adopt_station(self, candidates):
@@ -667,41 +828,77 @@ class Agent:
     def station(self, name):
         return next((s for s in self.stations() if s["name"] == name), None)
 
+    def add_sta_data(self, radio, name, ssid, password, security, bssid=None, mac=None):
+        """add_sta for one station, as lanforge-scripts' station_profile builds it."""
+        data = {"shelf": 1, "resource": self.resource, "radio": radio, "sta_name": name,
+                "ssid": ssid, "key": password or "[BLANK]", "mode": 0,
+                "mac": mac or "xx:xx:xx:xx:*:xx", "ap": bssid or "DEFAULT",
+                "flags": security_flags(security), "flags_mask": ADD_STA_SECURITY_MASK | ADD_STA_80211U}
+        if "wpa3" in str(security or "").lower():
+            data["ieee80211w"] = 2          # WPA3 (SAE) needs protected management frames
+        return data
+
+    def send(self, command, data, linked, local=True):
+        """A station command: to the manager while linked (it forwards it here and keeps its
+        copy right), else to this box only, remembered for the manager's next reconnect."""
+        name = data.get("port") or data.get("sta_name")
+        if linked:
+            if self.manager_cli(command, data, wait=5):
+                if local:
+                    try:
+                        api_cli(command, data)
+                    except HTTP_ERRORS as e:
+                        log.debug("local %s %s after the manager: %s", command, name, e)
+                return
+            self.step("The manager did not take {} {}: sending it to this box only".format(command, name),
+                      logging.WARNING)
+        self.mark_unsynced(name)
+        api_cli(command, data)
+
     def create_station(self, radio, ssid, password, security, start_id, aux, bssid=None):
-        script = os.path.join(self.config["scripts_dir"], "py-scripts", "create_station.py")
+        """Create station sta<start_id> on `radio` with DHCP (and Aux mgt + lite if `aux`),
+        bring it up and wait for its IP. True when it has one; a station that does not
+        connect is left for the caller to delete."""
         name = "sta{:04d}".format(start_id)
+        security = str(security or "open").lower()
         self.remember_station(name, {"ssid": ssid, "password": password, "security": security,
                                      "bssid": bssid, "radio": radio})
-        # Through the manager while linked, so its copy has the station; else on this box only.
-        mgr = self.manager_ip() if manager_links() else None
-        if not mgr:
-            self.mark_unsynced(name)
-        cmd = [sys.executable, script, "--mgr", mgr or "127.0.0.1",
-               "--radio", "1.{}.{}".format(self.resource, radio),
-               "--ssid", ssid, "--passwd", password or "[BLANK]", "--security", security or "open",
-               "--num_stations", "1", "--start_id", str(start_id)]
-        if bssid:
-            cmd += ["--bssid", bssid]
-        if aux:
-            cmd += ["--aux_mgt", "--aux_mgt_lite"]
-        shown = ["***" if i > 0 and cmd[i - 1] == "--passwd" else c for i, c in enumerate(cmd)]
-        self.step("create_station.py " + " ".join(shlex.quote(c) for c in shown[2:])
-                  + ("" if mgr else "   (no manager link: on this box only)"))
+        linked = bool(manager_links())
+        if self.station(name):
+            self.delete_station(name)
+        self.step("Creating {} on {}: SSID {}, {}{}{}{}".format(
+            name, radio, ssid, security, ", BSSID " + bssid if bssid else "",
+            ", Aux mgt + lite" if aux else "",
+            "" if linked else "   (no manager link: on this box only)"))
+        base = {"shelf": 1, "resource": self.resource, "port": name}
         try:
-            proc = subprocess.run(cmd, cwd=os.path.dirname(script), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True,
-                                  timeout=int(self.config.get("station_timeout") or 240))
-        except subprocess.TimeoutExpired:
-            self.step("create_station.py timed out", logging.ERROR)
+            # 1. the station, admin down
+            data = self.add_sta_data(radio, name, ssid, password, security, bssid)
+            data["flags"] |= ADD_STA_CREATE_ADMIN_DOWN
+            data["flags_mask"] |= ADD_STA_CREATE_ADMIN_DOWN
+            self.send("add_sta", data, linked, local=False)
+            if not wait_until(lambda: self.station(name), 30, interval=2, what="appear " + name):
+                self.step("Station {} did not appear on {}".format(name, radio), logging.ERROR)
+                return False
+            # 2. DHCP, still down; 3. Aux mgt + Aux mgt lite; 4. up
+            self.send("set_port", dict(base, current_flags=IF_DOWN_FLAG | USE_DHCP_FLAG,
+                                       interest=INTEREST_IFDOWN | INTEREST_DHCP), linked)
+            if aux:
+                self.send("set_port", dict(base, current_flags=AUX_MGT_FLAG | AUX_MGT_LITE_FLAG,
+                                           interest=INTEREST_AUX_MGT), linked)
+            self.send("set_port", dict(base, current_flags=0, interest=INTEREST_IFDOWN), linked)
+        except HTTP_ERRORS as e:
+            self.step("LANforge refused the station: {}".format(e), logging.ERROR)
             return False
-        lines = proc.stdout.splitlines()
-        # The radio choice (--radio auto) and the last lines, each once.
-        shown = [l for l in lines if "Radio auto" in l or "candidate" in l][-12:]
-        shown += [l for l in lines[-12:] if l not in shown]
-        for line in shown:
-            if line.strip():
-                self.step("  " + line.strip()[-200:], logging.DEBUG)
-        return proc.returncode == 0
+        timeout = int(self.config.get("ip_timeout") or 90)
+        if not wait_until(lambda: (self.station(name) or {}).get("ip"), timeout, interval=3, what="ip " + name):
+            s = self.station(name) or {}
+            self.step("{} got no IP in {} s (SSID seen: {}, AP: {})".format(
+                name, timeout, s.get("ssid") or "-", s.get("bssid") or "-"), logging.WARNING)
+            return False
+        s = self.station(name)
+        self.step("{} is up: IP {}, AP {}, channel {}".format(s["eid"], s["ip"], s.get("bssid"), s.get("channel")))
+        return True
 
     # ----------------------------------------------------------- boot: management station
 
@@ -727,15 +924,14 @@ class Agent:
                 if s["aux_mgt"]:
                     self.set_aux(s["name"], False)
 
-        # The network this box was last moved to (Move to network) first, so a box without
-        # eth0 comes back where its manager is; then the default network.
+        # The default network (after a move: the network moved to, so a box without eth0 comes
+        # back where its manager is), then the fallback network (the default before the move).
         candidates = []
-        last = self.load_last_network()
-        if last:
-            candidates.append(("last network", last))
-        d = self.config["default_station"]
-        if not last or last.get("ssid") != d.get("ssid"):
-            candidates.append(("default network", d))
+        for what, net in (("last network", self.load_last_network()),          # agents before 0.6.2
+                          ("default network", self.config.get("default_station")),
+                          ("fallback network", self.config.get("fallback_station"))):
+            if net and net.get("ssid") and all(net["ssid"] != n["ssid"] for _, n in candidates):
+                candidates.append((what, net))
         # A station already up on one of these networks: give it Aux mgt instead of a new one.
         s = self.adopt_station(candidates)
         if s:
@@ -747,7 +943,8 @@ class Agent:
             if str(net.get("security") or "open").lower() != "open" and not net.get("password"):
                 errors.append("no password for {}".format(net.get("ssid")))
                 continue
-            for radio in self.radio_order(str(net.get("radio") or "auto").strip(), net["ssid"]):
+            for radio in self.radio_order(str(net.get("radio") or "auto").strip(), net["ssid"],
+                                          net.get("security")):
                 self.set_boot("running", "station", "creating {} on {}".format(net["ssid"], radio))
                 self.step("Creating the management station on the {} {} ({})".format(what, net["ssid"], radio))
                 start_id = self.free_station_id()
@@ -942,6 +1139,35 @@ class Agent:
     def save_last_network(self, net):
         self.write_state("last_network.json", net)
 
+    def set_default_network(self, net, keep_fallback=True):
+        """Make `net` the network used at boot and save it in the config file. The previous
+        default becomes the fallback (when it is another network), so a box without eth0 still
+        has somewhere to go if the new network is gone."""
+        net = {k: net.get(k) for k in ("ssid", "password", "security", "radio", "bssid", "name")
+               if net.get(k) not in (None, "")}
+        net.setdefault("radio", "auto")
+        net.setdefault("security", "open")
+        with self.config_lock:
+            old = self.config.get("default_station") or {}
+            if keep_fallback and old.get("ssid") and old["ssid"] != net["ssid"]:
+                self.config["fallback_station"] = old
+            elif (self.config.get("fallback_station") or {}).get("ssid") == net["ssid"]:
+                self.config.pop("fallback_station", None)
+            self.config["default_station"] = net
+            self.save_config()
+        self.remove_state("last_network.json")       # the default is the one to use now
+
+    def save_config(self):
+        """Write the config file (mode 600: it holds Wi-Fi passwords)."""
+        if not self.config_path:
+            return
+        keep = {k: v for k, v in self.config.items() if k not in ("state_dir",) or v != DEFAULT_CONFIG.get(k)}
+        tmp = self.config_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(keep, f, indent=2)
+        os.replace(tmp, self.config_path)
+
     def load_last_network(self):
         return self.read_state("last_network.json")
 
@@ -970,6 +1196,11 @@ class Agent:
         timeout = int(req.get("confirm_timeout") or self.config.get("confirm_timeout") or 600)
         try:
             self.step("Switch to network '{}' (SSID {}) on {}".format(req.get("dut_name", ""), ssid, radio))
+            if radio == "auto":
+                order = self.radio_order("auto", ssid, req.get("security"))
+                if not order:
+                    raise RuntimeError("No usable radio for {}".format(ssid))
+                radio = order[0]
             radios = self.radios()
             if "1.{}.{}".format(self.resource, radio) not in radios:
                 raise RuntimeError("Radio {} not found on resource {}".format(radio, self.resource))
@@ -981,7 +1212,7 @@ class Agent:
             new_start = self.free_station_id(avoid={old["name"]} if old else ())
             new_name = "sta{:04d}".format(new_start)
 
-            # 1. new station, no Aux mgt yet (create_station.py removes a stale one of that name)
+            # 1. new station, no Aux mgt yet (create_station removes a stale one of that name)
             self.job["phase"] = "creating"
             ok = self.create_station(radio, ssid, req.get("password"), req.get("security"), new_start,
                                      aux=False, bssid=req.get("bssid"))
@@ -1011,7 +1242,7 @@ class Agent:
                 try:
                     api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": new_name,
                                          "current_flags": 0, "interest": INTEREST_AUX_MGT})
-                except requests.RequestException:
+                except HTTP_ERRORS:
                     pass
             self.set_aux(new_name, True)
             if not wait_until(lambda: (self.station(new_name) or {}).get("aux_mgt"), 20, what="aux on new"):
@@ -1025,9 +1256,11 @@ class Agent:
             self.step("Waiting up to {} min for the manager over the new network".format(round(timeout / 60, 1)))
             self.confirm_or_roll_back(old, new_name, deadline, ssid)
 
-            self.save_last_network({"ssid": ssid, "password": req.get("password") or "",
-                                    "security": req.get("security") or "open", "bssid": req.get("bssid"),
-                                    "radio": radio, "name": req.get("dut_name") or ssid})
+            self.set_default_network({"ssid": ssid, "password": req.get("password") or "",
+                                      "security": req.get("security") or "open", "bssid": req.get("bssid"),
+                                      "radio": radio, "name": req.get("dut_name") or ssid})
+            self.step("Default network is now {} (fallback: {})".format(
+                ssid, (self.config.get("fallback_station") or {}).get("ssid") or "none"))
             self.job.update(state="done", phase="done", finished=time.time())
             self.step("Done: management is now on {} ({})".format(new["eid"], ssid))
         except Exception as e:
@@ -1047,7 +1280,7 @@ class Agent:
         try:
             api_cli("set_port", {"shelf": 1, "resource": self.resource, "port": old["name"],
                                  "current_flags": 0, "interest": INTEREST_IFDOWN | INTEREST_AUX_MGT})
-        except requests.RequestException:
+        except HTTP_ERRORS:
             pass
         if wait_until(lambda: (self.station(old["name"]) or {}).get("ip"), 120, interval=5, what="old ip"):
             self.step("Old station {} has IP {} again".format(old["eid"], self.station(old["name"])["ip"]))
@@ -1098,6 +1331,11 @@ class Agent:
 
     # ----------------------------------------------------------- status
 
+    def public_config(self):
+        """The default and fallback networks, without their passwords."""
+        return {key: {k: v for k, v in (self.config.get(key) or {}).items() if k != "password"} or None
+                for key in ("default_station", "fallback_station")}
+
     def status(self):
         cv = read_config_values()
         out = {
@@ -1110,8 +1348,7 @@ class Agent:
                          "bind_mgt": cv.get("bind_mgt"), "connect_mgr": cv.get("connect_mgr"),
                          "mgt_dev": cv.get("mgt_dev")},
             "vrf_isolate": os.path.exists(os.path.join(LF_HOME, "LF_VRF_ISOLATE")),
-            "config": {"default_station": {k: v for k, v in self.config["default_station"].items()
-                                           if k != "password"}},
+            "config": self.public_config(),
             "resource": self.resource,
             "stations": [],
             "mgmt_station": None,
@@ -1186,6 +1423,22 @@ def make_handler(agent):
                                                      "cluster from the UI instead".format(VERSION)})
             elif self.path.startswith("/api/reapply"):
                 job = agent.start_job("boot", agent.boot_once, {})
+            elif self.path.startswith("/api/default"):
+                ssid = str(body.get("ssid") or "").strip()
+                security = str(body.get("security") or "wpa2").lower()
+                if not ssid or len(ssid) > 32:
+                    return self.send_json(400, {"error": "SSID must be 1-32 characters"})
+                if security not in ADD_STA_SECURITY:
+                    return self.send_json(400, {"error": "security must be one of " + ", ".join(sorted(ADD_STA_SECURITY))})
+                password = str(body.get("password") or "")
+                if security != "open" and not 8 <= len(password) <= 63:
+                    return self.send_json(400, {"error": "a {} password must be 8-63 characters".format(security)})
+                agent.set_default_network({"ssid": ssid, "password": password, "security": security,
+                                           "radio": str(body.get("radio") or "auto"),
+                                           "bssid": body.get("bssid") or None, "name": body.get("name") or ssid},
+                                          keep_fallback=bool(body.get("keep_fallback", True)))
+                agent.step("Default network set to {} ({}) from the UI".format(ssid, security))
+                return self.send_json(200, {"config": agent.public_config()})
             else:
                 return self.send_json(404, {"error": "not found"})
             if job is None:

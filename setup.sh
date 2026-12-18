@@ -18,9 +18,10 @@
 #   --security wpa2|wpa3|wpa|open   (default: wpa2)
 #   --radio NAME               radio for the management station (default: auto)
 #   --port N                   agent API port (default: 8095; the UI expects 8095)
-#   --lanforge-scripts DIR     default /home/lanforge/lanforge-scripts; cloned from
-#                              https://github.com/greearb/lanforge-scripts.git if missing
 #   --force                    start from the defaults instead of the existing config
+#
+# The agent needs only python3 (3.7+): it creates its station through the LANforge JSON
+# API itself, so lanforge-scripts is not needed or changed.
 #
 # Every check and step is logged to the screen and to /var/log/cluster_lf-setup.log.
 # All checks run first; if anything is missing, each problem is listed and nothing is changed.
@@ -29,18 +30,18 @@ set -uo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 LOG=/var/log/cluster_lf-setup.log
 LF_HOME=/home/lanforge
-LFS_URL="https://github.com/greearb/lanforge-scripts.git"
 AGENT_DEST=/opt/lf-auxmgt
 AGENT_CONF=/etc/lf-auxmgt.conf
 AGENT_STATE=/var/lib/lf-auxmgt
 UI_DEST=$LF_HOME/lf-auxmgt-ui
 UI_PORT=5190
 UNIT_DIR=/etc/systemd/system
-# lf-scripts/<file> -> <lanforge-scripts>/<path>
+# lf-scripts/<file> -> <lanforge-scripts>/<path>: copied in by setup.sh before 0.6.1;
+# "remove agent" still puts the originals back.
 OVERLAY="create_station.py:py-scripts/create_station.py station_profile.py:py-json/station_profile.py"
 BACKUP_SUFFIX=".orig-cluster_lf"
 # What the UI copies to a resource when it installs lf-auxmgt from the page.
-AGENT_BUNDLE="setup.sh agent/lf_auxmgt_agent.py agent/lf-auxmgt.service agent/lf-auxmgt.conf.example lf-scripts/create_station.py lf-scripts/station_profile.py"
+AGENT_BUNDLE="setup.sh agent/lf_auxmgt_agent.py agent/lf-auxmgt.service agent/lf-auxmgt.conf.example"
 
 # ------------------------------------------------------------------ logging
 ERRORS=0
@@ -84,9 +85,11 @@ run_step() {   # run_step "<what>" cmd args...: log the command's output, stop o
 check_common() {
     [ "$(id -u)" = 0 ] && ok "running as root" || missing "root: run with sudo, or as root"
     if command -v python3 >/dev/null; then
-        ok "python3 $(python3 -c 'import sys;print(sys.version.split()[0])')"
-        python3 -c "import requests" 2>/dev/null && ok "python3 module 'requests'" \
-            || missing "python3 module 'requests' (dnf install python3-requests)"
+        if python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'; then
+            ok "python3 $(python3 -c 'import sys;print(sys.version.split()[0])')"
+        else
+            missing "python3 3.7 or newer (found $(python3 -c 'import sys;print(sys.version.split()[0])'))"
+        fi
     else
         missing "python3"
     fi
@@ -96,8 +99,6 @@ check_common() {
 
 # ------------------------------------------------------------------ agent
 RADIO=""; SSID=""; PASSWORD=""; SECURITY=""; PORT=""; FORCE=0
-LFS=$LF_HOME/lanforge-scripts
-CLONE_LFS=0
 NEW_CONF=""
 
 parse_agent_args() {
@@ -108,7 +109,8 @@ parse_agent_args() {
                 case "$1" in
                     --radio) RADIO="$2" ;;
                     --ssid) SSID="$2" ;; --password) PASSWORD="$2" ;; --security) SECURITY="$2" ;;
-                    --port) PORT="$2" ;; --lanforge-scripts) LFS="${2%/}" ;;
+                    --port) PORT="$2" ;;
+                    --lanforge-scripts) warn "--lanforge-scripts is ignored: the agent no longer uses lanforge-scripts" ;;
                 esac
                 shift 2 ;;
             --force) FORCE=1; shift ;;
@@ -125,10 +127,6 @@ check_agent() {
     check_common
 
     # This repo's files
-    for pair in $OVERLAY; do
-        f="${pair%%:*}"
-        [ -f "$REPO/lf-scripts/$f" ] && ok "repo file lf-scripts/$f" || missing "repo file lf-scripts/$f (incomplete clone? git pull)"
-    done
     for f in agent/lf_auxmgt_agent.py agent/lf-auxmgt.service; do
         [ -f "$REPO/$f" ] && ok "repo file $f" || missing "repo file $f (incomplete clone? git pull)"
     done
@@ -154,23 +152,6 @@ check_agent() {
     fi
     command -v ss >/dev/null && ok "ss (to see the manager link)" || missing "ss (iproute package)"
 
-    # lanforge-scripts
-    if [ -d "$LFS/py-scripts" ]; then
-        ok "lanforge-scripts: $LFS"
-    elif [ -e "$LFS" ] && [ -n "$(ls -A "$LFS" 2>/dev/null)" ]; then
-        missing "lanforge-scripts: $LFS exists but has no py-scripts/ (give --lanforge-scripts DIR)"
-    else
-        CLONE_LFS=1
-        log "lanforge-scripts: $LFS not found; it will be cloned from $LFS_URL"
-        if ! command -v git >/dev/null; then
-            missing "git (needed to clone lanforge-scripts): dnf install git, or copy a lanforge-scripts folder to $LFS"
-        elif timeout 20 git ls-remote --heads "$LFS_URL" >/dev/null 2>&1; then
-            ok "GitHub reachable ($LFS_URL)"
-        else
-            missing "GitHub not reachable from this LANforge: copy a lanforge-scripts folder to $LFS, or give --lanforge-scripts DIR"
-        fi
-    fi
-
     # Values
     for pair in "port:$PORT:1:65535"; do
         IFS=: read -r name val lo hi <<< "$pair"
@@ -187,19 +168,19 @@ check_agent() {
     NEW_CONF="$(mktemp)"
     trap 'rm -f "$NEW_CONF"' EXIT
     local out
-    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$LFS" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" 2>&1 <<'EOF'
+    if out=$(python3 - "$AGENT_CONF" "$NEW_CONF" "$FORCE" "$RADIO" "$SSID" "$PASSWORD" "$SECURITY" "$PORT" 2>&1 <<'EOF'
 import json, os, sys
-path, out, force, lfs, radio, ssid, password, security, port = sys.argv[1:]
+path, out, force, radio, ssid, password, security, port = sys.argv[1:]
 conf = {"api_port": 8095,
         "default_station": {"radio": "auto", "ssid": "Candela-Office", "password": "RiseAnvil%31", "security": "wpa2"}}
 if force != "1" and os.path.exists(path):
     with open(path) as f:
         old = json.load(f)
-    # realm/resource/mode/manager were agent settings before 0.6: dropped
+    # realm/resource/mode/manager (before 0.6) and scripts_dir/station_timeout (before 0.6.1): dropped
     conf.update({k: v for k, v in old.items()
-                 if k not in ("default_station", "realm", "resource", "mode", "manager", "realm_confirm_timeout")})
+                 if k not in ("default_station", "realm", "resource", "mode", "manager", "realm_confirm_timeout",
+                              "scripts_dir", "station_timeout")})
     conf["default_station"].update(old.get("default_station") or {})
-conf["scripts_dir"] = lfs
 if port.isdigit():
     conf["api_port"] = int(port)
 st = conf["default_station"]
@@ -225,34 +206,6 @@ EOF
 
 install_agent() {
     log "---- installing the agent"
-    if [ "$CLONE_LFS" = 1 ]; then
-        rm -rf "$LFS"
-        run_step "Cloning $LFS_URL into $LFS" git clone --depth 1 "$LFS_URL" "$LFS"
-        chown -R lanforge:lanforge "$LFS"
-    fi
-
-    for pair in $OVERLAY; do
-        local src="$REPO/lf-scripts/${pair%%:*}" rel="${pair#*:}"
-        local dst="$LFS/$rel"
-        if [ -f "$dst" ] && [ ! -f "$dst$BACKUP_SUFFIX" ] && ! cmp -s "$src" "$dst"; then
-            cp -p "$dst" "$dst$BACKUP_SUFFIX" && log "saved the original $rel as $rel$BACKUP_SUFFIX"
-        fi
-        mkdir -p "$(dirname "$dst")"
-        cp "$src" "$dst" && chown lanforge:lanforge "$dst" || die "could not copy lf-scripts/${pair%%:*} to $dst"
-        ok "lf-scripts/${pair%%:*} -> $dst"
-    done
-    local helpout
-    if helpout=$(cd "$LFS/py-scripts" && python3 create_station.py --help 2>&1); then
-        ok "create_station.py runs in $LFS"
-    else
-        echo "$helpout" | tail -5 | sed "s/^/$(stamp) [ ERROR ]   /"
-        for pair in $OVERLAY; do
-            local dst="$LFS/${pair#*:}"
-            [ -f "$dst$BACKUP_SUFFIX" ] && cp -p "$dst$BACKUP_SUFFIX" "$dst"
-        done
-        die "create_station.py does not run in $LFS (lanforge-scripts too old?). The original files were put back. Update it (git -C $LFS pull) or give --lanforge-scripts DIR."
-    fi
-
     mkdir -p "$AGENT_DEST"
     rm -rf "$AGENT_DEST/lanforge-scripts" "$AGENT_DEST/uninstall.sh"     # left by older versions
     cp "$REPO/agent/lf_auxmgt_agent.py" "$AGENT_DEST/" && chmod 755 "$AGENT_DEST/lf_auxmgt_agent.py" \
@@ -297,6 +250,8 @@ check_ui() {
     for f in ui/backend/server.py ui/frontend/dist/index.html ui/lf-auxmgt-ui.service $AGENT_BUNDLE; do
         [ -f "$REPO/$f" ] && ok "repo file $f" || missing "repo file $f (incomplete clone? git pull)"
     done
+    python3 -c "import requests" 2>/dev/null && ok "python3 module 'requests'" \
+        || missing "python3 module 'requests' (dnf install python3-requests)"
     # "Install lf-auxmgt" in the page logs in to resources with a password over SSH.
     if python3 -c "import paramiko" 2>/dev/null; then
         ok "python3 module 'paramiko' (for installing lf-auxmgt from the page)"
